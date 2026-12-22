@@ -115,9 +115,9 @@ checkpoint version blocks resumption. Explicit checkpoint migration remains an
 architecture task before broader workflow upgrades.
 
 Stop calls the cancel API. Switching conversations, closing a tab or reconnecting
-only detaches the stream. Operator interventions are accepted at approval
-checkpoints and apply after the current tool batch; they cannot alter the saved
-approval action. Rejected calls produce tool results and the remaining batch
+only detaches the stream. Operator interventions are accepted until the run ends and
+are shown to the model before its next step; they cannot alter the saved approval
+action. Rejected calls produce tool results and the remaining batch
 continues. Admission limits bound active runs per actor.
 
 Custom skill operations
@@ -242,7 +242,9 @@ clock_skew_suspected, record_count and field names (services/evidence.py).
 Final answers are checked deterministically (services/grounding.py) against THIS
 run's tool messages: cited ev_ ids must have been returned by a successful tool
 call; the answer must cite when evidence exists; numbers with two or more digits
-(or a decimal part) must appear in tool results or the user's request.
+(or a decimal part) must appear in tool results or the user's request. The same value
+in another form counts: 2.840.000 or 2,840,000, 93,7 for 93.66, 96% for a ratio 0.96.
+IP addresses must match exactly. The UI shows every problem found under the answer.
 Statuses: grounded, not_applicable, uncited, invalid_citation, unsupported_numbers.
 EVIDENCE_ENFORCEMENT=off|warn|strict (default warn): warn adds "grounding" to the
 final_answer event; strict ends the run with error ANSWER_UNGROUNDED and no final
@@ -330,14 +332,16 @@ Intervention lifecycle and execution telemetry (P2-04/P2-05)
 Migrations 0013 (run_interventions) and 0014 (tool_executions.started_at,
 duration_ms, skill_ref, all nullable) bring the head to 0014; back up, stop writers
 and finish or cancel waiting runs first, as for earlier migrations.
-Interventions: POST /api/runs/{id}/interventions still only accepts an instruction
-at a safe approval checkpoint (it never changes the action being approved) and now
-returns intervention_id. Each one is a row with status pending -> delivered (shown to
-the model after the current tool batch; the worker marks it when it appends the
-intervention_applied event) or undelivered (the run ended, was cancelled, or the
+Interventions: POST /api/runs/{id}/interventions accepts an instruction while the run
+is queued, running or waiting for approval (it never changes the action being approved)
+and returns intervention_id; at most 5 may be waiting, and an ended run answers 409.
+Each one is a row with status pending -> delivered (shown to the model before its next
+call; the worker marks exactly those when it appends the intervention_applied event) or
+undelivered (the run ended, was cancelled, or the
 worker died first). GET /api/runs/{id} lists them with created_at/delivered_at; a
 pending row of a finished run is always reported undelivered, so "accepted" is never
-mistaken for "applied". Not built: injecting while a tool batch is executing, and
+mistaken for "applied". One that arrives while the final answer is being written gets
+one more model step. Not built: interrupting a tool batch that is executing, and
 requeueing an undelivered instruction into a new run (deliberately not automatic: a
 stale instruction must not silently steer another task).
 Telemetry: every durable tool execution records started_at, duration_ms and
@@ -348,9 +352,14 @@ separates kind "read" (load_skill/read_skill_file) from "execute", so reads are 
 mixed into error rates. Unknown or still-running outcomes are never counted as
 success; rows from before 0014 have no timing and are only counted as
 untimed_legacy_rows. Labels are tool name and version only (bounded cardinality).
-Deliberately not done from P2-04: model-specific token estimators (no offline
-tokenizer for every provider; the conservative UTF-8 byte proxy stays, which can only
-over-estimate), LLM summaries of old context (a summarising model call adds cost and
+Context size is a token estimate from character classes (services/context_manager.py),
+calibrated on Vietnamese text, alarm JSON and code against the Claude 2 and cl100k
+tokenizers: close to or above both, and about half of the UTF-8 byte count used before.
+LLM_CONTEXT_MARGIN absorbs the rest. When the current turn alone is too large, its older
+tool results are shortened (list items and long strings cut, totals and evidence ids
+kept, a note says what was omitted) instead of failing with CONTEXT_BUDGET_EXCEEDED.
+Skill instructions are never shortened, and the saved history keeps the full results.
+Deliberately not done from P2-04: model-specific tokenizers, LLM summaries of old context (a summarising model call adds cost and
 a path where a summary could drop an approval or entity; the extractive excerpt
 stays), and an external prompt registry (prompts are pinned by hash per run since
 0010 and a remote registry would add a dependency that can block runs).
@@ -358,15 +367,64 @@ stays), and an external prompt registry (prompts are pinned by hash per run sinc
 Approval inbox
 --------------
 GET /api/approvals/pending (approver or admin) lists every live approval the caller
-may see across conversations: status pending and not expired, conversation not
-deleted, soonest expiry first, at most 200. Visibility follows conversation
-ownership (admins see all, others only their own). Each item has the waiting run_id
-(if any) and "actionable": whether the caller's host/service scope and the server
-allowlist would permit approving it. That flag is only a hint; the decision endpoint
-checks scope again. Details are redacted. The UI shows the inbox to approvers and
-admins, refreshes every 15 s and after run changes, and "Open" loads the
-conversation where the existing approve/reject controls are; there is no one-click
-approve from the inbox, so the operator always sees the full context first.
+may decide or owns: status pending and not expired, conversation not deleted, soonest
+expiry first, at most 200. An approver sees requests from their own conversations plus
+any request whose host and service are in their scope; admins see all. Each item has the
+waiting run_id (if any), "actionable" and "blocked_reason" (scope, self_approval or
+null). These are hints; the decision endpoint checks again. Details are redacted.
+Another person's request shows the action only: can_open is false, the conversation
+title is withheld and the conversation itself stays 404.
+Separation of duties: with AUTH_MODE=bearer the requester, recorded as requested_by when
+the engine creates the request, cannot approve it, admin included (403, audited as
+approval.denied). They may still reject it or stop the run. APPROVAL_ALLOW_SELF=true
+turns this off for a deployment with a single operator; AUTH_MODE=local has one identity
+and is exempt. A request without requested_by is refused. APPROVAL_EXPIRY_SECONDS
+(default 300) sets how long a request waits.
+The UI shows the inbox to approvers and admins and refreshes every 15 s and after run
+changes. "Open" loads a conversation the caller may read; a request from somebody else's
+conversation is approved or rejected in the inbox, next to its command and the metrics
+measured before it. The requester's page follows the decision by itself.
+
+Streamed answers
+----------------
+text_delta events now carry the answer in pieces, at most one per 150 ms because each
+piece is a database write, with the model step in "iteration". Redaction works on one
+event at a time, so core/text_stream.py cuts only after whitespace and holds back text
+that could still grow into a credential (password=..., Bearer ..., private keys, the
+configured secrets). Held text is dropped when the provider fails.
+
+Concurrent runs
+---------------
+One worker process runs up to WORKER_CONCURRENCY runs at once (default 4), each with its
+own lease, budget and principal; one conversation still has one active run. A stop
+request lets active runs finish; the forced stop records each as failed, or unknown when
+a write was in flight. A failed database poll is retried and the worker exits after 5
+failures in a row. SQLite has a single writer: use PostgreSQL beyond development.
+
+Network overview, ping and restart
+----------------------------------
+network_alarm_overview counts every active alarm in ClickHouse and ranks error codes,
+devices and sites. It needs access to all sites (admin or sites "*"). When the inventory
+is down it and alarm_statistics still return the counts, without names and site ranking,
+and say so. A domain filter needs the inventory and fails instead.
+ping_node sends ICMP and tries the SSH port from the backend host; it exists only with
+SSH_ALLOWED_HOSTS set and refuses other hosts. The runtime image has no ping program, so
+in Compose the ICMP part reads "unavailable" and the SSH port decides. No reply does not
+prove that a node is off.
+restart_service restarts one named container (docker restart). It is offered only with SSH
+credentials, SSH_ALLOWED_HOSTS and SSH_ALLOWED_SERVICES, reads the container state and node
+metrics first, and always stops for approval; the approved command goes through the same
+allowlist, content hash, cooldown and post-check as node_health_remediate.
+These tools change the built-in catalog: finish or cancel queued and waiting runs before
+deploying, or they stop with a catalog error.
+
+Alarm window end
+----------------
+alarm_statistics and noc_alarm_enrichment accept window_end: "now" (default) or
+"latest_alarm", which counts back from the newest record of the source. Use it for the
+static data set below, where every window ending now is empty. Results carry "window"
+with start, end and end_basis, and a note with the age when the end is old, so past
+figures are not presented as the current state.
 
 Findings from a run against the real alarm and inventory servers (18/11/2026)
 -----------------------------------------------------------------------------
