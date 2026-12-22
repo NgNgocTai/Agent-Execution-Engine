@@ -5,9 +5,11 @@ from typing import AsyncGenerator
 from datetime import datetime, timedelta, timezone
 
 from core.event_emitter import EventEmitter
-from core.auth import require
+from core.auth import principal, require
 from core.schemas import AgentEvent, NormalizedMessage, NormalizedToolCall
+from core.text_stream import TextSegmenter
 from services.history import build_messages
+from services.interventions import MESSAGE_PREFIX
 from services.prompts import get_system_prompt
 from services.providers.base import LLMProvider
 from services.providers.gateway import complete
@@ -75,6 +77,7 @@ class AgentEngine:
         resume: bool = False,
         checkpoint: dict | None = None,
         save_checkpoint=None,
+        pending_interventions=None,
         trace_holder: dict | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         start_time = time.monotonic()
@@ -105,6 +108,7 @@ class AgentEngine:
         global_executed_tools = set()
         budget = RunBudget(checkpoint.get("budget") if checkpoint else None)
         interventions = []
+        instructions = [user_message]
         resumed_calls = None
         if checkpoint is not None:
             if checkpoint.get("version") != 1:
@@ -131,6 +135,18 @@ class AgentEngine:
 
         while iteration < MAX_ITERATIONS or resumed_calls:
             require("operator")
+            if not resumed_calls:
+                # Between steps no tool batch is open, so an instruction can be added safely.
+                arrived = await pending_interventions() if pending_interventions else []
+                # Checkpoints written before active interventions also carry their text.
+                texts = [*interventions, *(item["message"] for item in arrived if item["message"] not in interventions)]
+                interventions = []
+                if texts:
+                    messages += [NormalizedMessage(role="user", content=MESSAGE_PREFIX + text) for text in texts]
+                    instructions += texts
+                    applied = emitter.thinking("Operator intervention applied", iteration)
+                    applied.data["intervention_ids"] = [item["id"] for item in arrived]
+                    yield applied
             if resumed_calls:
                 pending_tool_calls = resumed_calls
                 resumed_calls = None
@@ -161,6 +177,7 @@ class AgentEngine:
                     return
                 yield emitter.progress("Preparing model call", iteration, step_key=f"llm:{iteration}", status="running", kind="llm")
 
+                segmenter = TextSegmenter()
                 async for response in complete(provider, messages, tools):
                     if response.token_usage:
                         total_token_usage = response.token_usage
@@ -187,6 +204,9 @@ class AgentEngine:
 
                     if response.text_content:
                         accumulated_text += response.text_content
+                        piece = segmenter.feed(response.text_content)
+                        if piece:
+                            yield emitter.text_delta(piece, iteration)
 
                     if response.thinking_content:
                         if not accumulated_thinking:
@@ -222,10 +242,11 @@ class AgentEngine:
                     yield error
                     return
 
-                if accumulated_text:
-                    # Redact a complete bounded output instead of independent
-                    # token chunks, where a credential could span two events.
-                    yield emitter.text_delta(accumulated_text)
+                # Only a completed output releases the held tail; after a provider
+                # error it could be the first half of a credential.
+                tail = segmenter.flush()
+                if tail:
+                    yield emitter.text_delta(tail, iteration)
 
                 # Nếu có tool calls mà LLM lười không giải thích -> Tự động tạo reasoning
                 if pending_tool_calls:
@@ -249,6 +270,8 @@ class AgentEngine:
                                 thinking_content=None,
                             )
                         )
+                    if pending_interventions and iteration < MAX_ITERATIONS and await pending_interventions():
+                        continue  # an instruction arrived during this answer; the next step takes it
                     break
 
                 assistant_msg = NormalizedMessage(
@@ -316,10 +339,11 @@ class AgentEngine:
 
                     expires_at = (
                         datetime.now(timezone.utc).replace(tzinfo=None)
-                        + timedelta(minutes=5)
+                        + timedelta(seconds=settings.approval_expiry_seconds)
                     )
                     approval_metadata = dict(result.approval_metadata or {})
                     approval_metadata["expires_at"] = expires_at.isoformat()
+                    approval_metadata["requested_by"] = principal().subject
 
                     await approval_repo.create_pending(
                         conversation_id=session_id,
@@ -376,11 +400,6 @@ class AgentEngine:
                     is_error=is_err
                 )
                 messages.append(tool_msg)
-            if interventions:
-                for intervention in interventions:
-                    messages.append(NormalizedMessage(role="user", content="Operator intervention after the completed tool batch: " + intervention))
-                interventions = []
-                yield emitter.thinking("Operator intervention applied", iteration)
         else:
             # --- Langfuse: Ghi nhận lỗi vượt giới hạn ---
             if trace_ctx:
@@ -409,7 +428,7 @@ class AgentEngine:
         grounding = None
         if settings.evidence_enforcement != "off":
             grounding = check_answer(
-                accumulated_text, messages[_run_start(messages, user_message) :], user_message
+                accumulated_text, messages[_run_start(messages, user_message) :], "\n".join(instructions)
             )
             if settings.evidence_enforcement == "strict" and grounding["status"] not in {
                 "grounded",

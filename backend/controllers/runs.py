@@ -74,7 +74,7 @@ async def list_runs(conversation_id: str, limit: int = Query(20, ge=1, le=100)):
 
 @router.get("/approvals/pending")
 async def approval_inbox(limit: int = Query(100, ge=1, le=200)):
-    """Every live approval the caller may decide, across their conversations."""
+    """Live approvals of the caller's conversations and of their host/service scope."""
     require("approver")
     async with async_session() as session:
         items = await ApprovalRepository(session).list_pending_for_actor(limit)
@@ -306,41 +306,48 @@ async def intervene(run_id: str, req: InterventionRequest):
         raise HTTPException(422, "Intervention must not be blank")
     async with async_session() as session:
         await get_owned(session, run_id)
+        # Locks the job the worker also locks before each commit, so the run cannot end
+        # between this check and the insert.
         locked = await session.execute(
             update(RunJob)
-            .where(RunJob.run_id == run_id, RunJob.status == "waiting_approval")
-            .values(status="waiting_approval")
+            .where(
+                RunJob.run_id == run_id,
+                RunJob.status.in_(["queued", "running", "waiting_approval"]),
+            )
+            .values(run_id=RunJob.run_id)
         )
         if not locked.rowcount:
-            raise HTTPException(409, "Intervention requires a safe approval checkpoint")
-        checkpoint = await session.get(RunCheckpoint, run_id)
-        if not checkpoint or checkpoint.version != 1:
-            raise HTTPException(409, "Checkpoint is unavailable")
-        state = json.loads(checkpoint.state)
-        interventions = state.get("interventions", [])
-        if len(interventions) >= 5:
-            raise HTTPException(429, "Checkpoint intervention limit reached")
-        from services.interventions import record
+            raise HTTPException(409, "The run has already ended; send a new message instead")
+        from services.interventions import MAX_PENDING, pending, record
 
-        state["interventions"] = [*interventions, redact(req.message)]
-        checkpoint.state = json.dumps(state, ensure_ascii=False)
+        if len(await pending(session, run_id)) >= MAX_PENDING:
+            raise HTTPException(429, "Too many instructions are waiting; let the run apply them first")
         intervention_id = await record(session, run_id, redact(req.message))
         await append_event(
             session,
             run_id,
             "intervention_accepted",
-            {"message": "Operator intervention accepted for the next safe checkpoint"},
+            {"message": "Operator intervention accepted for the next step"},
         )
         await session.commit()
         # "accepted" is not "applied": poll the run snapshot for delivered/undelivered.
-        return {"status": "accepted", "applies_after": "current_tool_batch", "intervention_id": intervention_id}
+        return {"status": "accepted", "applies_after": "current_step", "intervention_id": intervention_id}
 
 
 @router.post("/runs/{run_id}/approve")
 async def approve(run_id: str, req: RunApprovalRequest):
     require("approver")
     async with async_session() as session:
-        run = await get_owned(session, run_id)
+        run = await session.get(Run, run_id)
+        # Not get_owned: an approver decides requests from other people's
+        # conversations, limited to their own host/service scope.
+        if run is None or (
+            await ConversationRepository(session).get(run.conversation_id) is None
+            and not await ApprovalRepository(session).in_scope_for_actor(
+                run.conversation_id, req.call_id
+            )
+        ):
+            raise HTTPException(404, "Run not found")
         checkpoint = await session.get(RunCheckpoint, run_id)
         state = (
             json.loads(checkpoint.state)
@@ -367,4 +374,4 @@ async def approve(run_id: str, req: RunApprovalRequest):
 
     async with async_session() as session:
         await queue_resolved_approval(session, run_id)
-        return public_run(await get_owned(session, run_id))
+        return public_run(await session.get(Run, run_id, populate_existing=True))

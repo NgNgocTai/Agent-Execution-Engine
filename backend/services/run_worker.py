@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import suppress
 import json
+import logging
 from uuid import uuid4
 from sqlalchemy import select, update
 
@@ -25,6 +26,12 @@ from services.tool_executor import ToolExecutor
 from core.request_context import run_id as current_run_id
 from services.workflow.state import RunState, CheckpointIncompatible
 from services.providers.lifecycle import close_provider
+
+
+logger = logging.getLogger(__name__)
+
+POLL_SECONDS = 0.5
+MAX_POLL_FAILURES = 5
 
 
 def actor_for_subject(subject):
@@ -125,6 +132,13 @@ class RunWorker:
                     else:
                         record.state = json.dumps(state, ensure_ascii=False)
 
+                async def pending_interventions():
+                    from services.interventions import pending
+
+                    # Its own session: this must not hold a transaction during a model call.
+                    async with self.sessions() as reader:
+                        return await pending(reader, run_id)
+
                 provider = self.provider_factory(run.provider)
                 async for event in engine.run(
                     run.conversation_id,
@@ -135,6 +149,7 @@ class RunWorker:
                     resume=True,
                     checkpoint=checkpoint,
                     save_checkpoint=save_checkpoint,
+                    pending_interventions=pending_interventions,
                 ):
                     await fence(session, run_id, token)
                     terminal = event.type in {
@@ -223,7 +238,9 @@ class RunWorker:
                         if applied:
                             from services.interventions import mark_delivered
 
-                            await mark_delivered(session, run_id)
+                            await mark_delivered(
+                                session, run_id, event.data.get("intervention_ids", [])
+                            )
                         await append_event(
                             session,
                             run_id,
@@ -328,29 +345,63 @@ class RunWorker:
             with suppress(Exception, asyncio.CancelledError):
                 await heartbeat
 
-    async def run_forever(self):
-        while not self.stop.is_set():
-            async with self.sessions() as session:
-                await recover_expired(session)
-                query = (
-                    select(Run.id)
-                    .where(Run.status == "waiting_approval")
-                    .order_by(Run.id)
-                    .limit(100)
-                )
-                if self.approval_cursor:
-                    query = query.where(Run.id > self.approval_cursor)
-                waiting = (await session.scalars(query)).all()
-                self.approval_cursor = waiting[-1] if waiting else None
-                from services.approval_resume import queue_resolved_approval
+    async def _poll(self, accept):
+        """Recover, resume resolved approvals and, with a free slot, claim one job."""
+        async with self.sessions() as session:
+            await recover_expired(session)
+            query = (
+                select(Run.id)
+                .where(Run.status == "waiting_approval")
+                .order_by(Run.id)
+                .limit(100)
+            )
+            if self.approval_cursor:
+                query = query.where(Run.id > self.approval_cursor)
+            waiting = (await session.scalars(query)).all()
+            self.approval_cursor = waiting[-1] if waiting else None
+            from services.approval_resume import queue_resolved_approval
 
-                for run_id in waiting:
-                    await queue_resolved_approval(session, run_id)
-                job = await claim(session, self.worker_id)
-            if job:
-                await self.process(*job)
-            else:
+            for run_id in waiting:
+                await queue_resolved_approval(session, run_id)
+            return await claim(session, self.worker_id) if accept else None
+
+    async def _process_isolated(self, run_id, token):
+        """One run's unexpected failure must not stop the others; its lease expires."""
+        try:
+            await self.process(run_id, token)
+        except Exception:
+            logger.exception("Run processing failed; the lease will be recovered")
+
+    async def run_forever(self):
+        """Process up to WORKER_CONCURRENCY runs at once until asked to stop.
+
+        A stop request lets the active runs finish. Cancelling this coroutine cancels
+        them, and each records its own interrupted or unknown outcome first.
+        """
+        active, failures = set(), 0
+        try:
+            while not self.stop.is_set():
                 try:
-                    await asyncio.wait_for(self.stop.wait(), timeout=0.5)
-                except TimeoutError:
-                    pass
+                    job = await self._poll(len(active) < settings.worker_concurrency)
+                    failures = 0
+                except Exception:
+                    # A busy or restarting database must not end the active runs.
+                    failures += 1
+                    if failures >= MAX_POLL_FAILURES:
+                        raise
+                    logger.exception("Worker poll failed (%d in a row)", failures)
+                    job = None
+                if job:
+                    task = asyncio.create_task(self._process_isolated(*job))
+                    active.add(task)
+                    task.add_done_callback(active.discard)
+                    continue
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.stop.wait(), timeout=POLL_SECONDS * 2**failures)
+            if active:
+                await asyncio.wait(set(active))
+        finally:
+            remaining = set(active)
+            for task in remaining:
+                task.cancel()
+            await asyncio.gather(*remaining, return_exceptions=True)

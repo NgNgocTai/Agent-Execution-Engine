@@ -5,6 +5,8 @@ from core.config import settings
 engine = create_async_engine(
     settings.database_url,
     echo=False,
+    # SQLite has one writer at a time; concurrent runs wait for it instead of failing.
+    connect_args={"timeout": 30} if settings.database_url.startswith("sqlite") else {},
 )
 
 async_session = async_sessionmaker(

@@ -1,8 +1,8 @@
 """Delivery lifecycle of operator interventions.
 
-An intervention is accepted at a safe checkpoint, shown to the model after the
-current tool batch, and only then is it "delivered". If the run ends first it is
-"undelivered": the API never implies an instruction was applied because it was
+An intervention is accepted while a run is queued, running or waiting for approval. The
+worker shows it to the model before the next model call, never inside a tool batch, and
+only then is it "delivered". If the run ends first it is "undelivered": the API never implies an instruction was applied because it was
 accepted. A pending row of a finished run reads as undelivered even if no code
 path settled it (crash, lease loss), so the state can never be stuck pending.
 """
@@ -14,6 +14,9 @@ from sqlalchemy import select, update
 from core.clock import utcnow
 from repositories.run_models import RunIntervention
 
+# Marks the message as part of the current request, not a new one.
+MESSAGE_PREFIX = "Operator intervention: "
+MAX_PENDING = 5
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "unknown"}
 
 
@@ -24,10 +27,24 @@ async def record(session, run_id, message):
     return item.id
 
 
-async def mark_delivered(session, run_id):
+async def pending(session, run_id):
+    rows = await session.scalars(
+        select(RunIntervention)
+        .where(RunIntervention.run_id == run_id, RunIntervention.status == "pending")
+        .order_by(RunIntervention.created_at, RunIntervention.id)
+    )
+    return [{"id": row.id, "message": row.message} for row in rows]
+
+
+async def mark_delivered(session, run_id, ids):
+    """Only the ones the model was shown: another may have been accepted meanwhile."""
     result = await session.execute(
         update(RunIntervention)
-        .where(RunIntervention.run_id == run_id, RunIntervention.status == "pending")
+        .where(
+            RunIntervention.run_id == run_id,
+            RunIntervention.status == "pending",
+            RunIntervention.id.in_(ids),
+        )
         .values(status="delivered", delivered_at=utcnow())
     )
     return result.rowcount

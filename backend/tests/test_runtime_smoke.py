@@ -16,6 +16,9 @@ import main
 
 class RuntimeSmokeTest(unittest.IsolatedAsyncioTestCase):
     async def test_fixture_startup_accepts_a_durable_run_and_drains_on_shutdown(self):
+        # unittest turns asyncio debug on, which slows the database code over ten times
+        # and makes the deadlines below measure the debugger instead of the app.
+        asyncio.get_running_loop().set_debug(False)
         with tempfile.TemporaryDirectory() as directory:
             engine = create_async_engine("sqlite+aiosqlite:///" + Path(directory, "runtime.db").as_posix())
             sessions = async_sessionmaker(engine, expire_on_commit=False)

@@ -30,6 +30,9 @@ from services.tool_executor import ToolExecutor
 class RunTest(unittest.IsolatedAsyncioTestCase):
     use_postgres = False
     async def asyncSetUp(self):
+        # unittest turns asyncio debug on; it records a stack per callback, which makes
+        # these database tests over ten times slower and their timeouts unreliable.
+        asyncio.get_running_loop().set_debug(False)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         if self.use_postgres:
@@ -194,6 +197,189 @@ class RunTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({execution.call_id for execution in executions}, {"one", "two"})
         self.assertTrue(any("Operator intervention" in (message.get("content") or "") for message in snapshot["messages"]))
         self.assertEqual([(i["status"], i["delivered_at"] is not None) for i in snapshot["interventions"]], [("delivered", True)])
+
+    async def run_worker_until(self, worker, done, seconds=20):
+        task = asyncio.create_task(worker.run_forever())
+        try:
+            async with asyncio.timeout(seconds):
+                while not await done():
+                    self.assertFalse(task.done())
+                    await asyncio.sleep(0.02)
+        finally:
+            worker.stop.set()
+            await asyncio.wait_for(task, timeout=10)
+
+    async def statuses(self):
+        async with self.sessions() as session:
+            return [status for status in await session.scalars(select(Run.status))]
+
+    async def test_worker_runs_several_jobs_at_once_up_to_the_limit(self):
+        started, release, full = asyncio.Semaphore(0), asyncio.Event(), asyncio.Event()
+
+        class Provider:
+            async def chat_completion(self, messages, tools):
+                started.release()
+                await release.wait()
+                yield NormalizedResponse(text_content="Answer")
+
+        class Watched(RunWorker):
+            async def _poll(self, accept):
+                if not accept:
+                    full.set()
+                return await super()._poll(accept)
+
+        for index in range(3):
+            await self.create(f"job-{index}")
+        worker = Watched(self.engine, self.sessions, lambda name: Provider())
+
+        async def finished():
+            if not release.is_set():
+                await started.acquire()
+                await started.acquire()  # both run at the same time
+                await full.wait()  # and the worker keeps polling without claiming a third
+                self.assertEqual(sorted(await self.statuses()), ["queued", "running", "running"])
+                release.set()
+            return set(await self.statuses()) == {"succeeded"}
+
+        with patch.object(settings, "worker_concurrency", 2):
+            await self.run_worker_until(worker, finished)
+
+    async def test_one_crashing_run_leaves_the_worker_and_the_others_alone(self):
+        from services import run_worker
+
+        bad, good = await self.create("bad"), await self.create("good")
+
+        class Provider:
+            async def chat_completion(self, messages, tools):
+                yield NormalizedResponse(text_content="Answer")
+
+        original = RunWorker.process
+
+        async def process(worker, run_id, token):
+            if run_id == bad.id:
+                raise RuntimeError("lost database")
+            await original(worker, run_id, token)
+
+        async def finished():
+            return (await routes.snapshot(good.id))["status"] == "succeeded"
+
+        with patch.object(RunWorker, "process", process), self.assertLogs(run_worker.logger, "ERROR"):
+            await self.run_worker_until(RunWorker(self.engine, self.sessions, lambda name: Provider()), finished)
+
+    async def test_cancelling_the_worker_records_every_active_run(self):
+        started = asyncio.Semaphore(0)
+
+        class Provider:
+            async def chat_completion(self, messages, tools):
+                started.release()
+                await asyncio.sleep(60)
+                yield NormalizedResponse(text_content="Never")
+
+        await self.create("a")
+        await self.create("b")
+        task = asyncio.create_task(RunWorker(self.engine, self.sessions, lambda name: Provider()).run_forever())
+        async with asyncio.timeout(20):
+            await started.acquire()
+            await started.acquire()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(await self.statuses(), ["failed", "failed"])
+
+    async def test_instructions_reach_a_running_model_between_steps_and_after_its_answer(self):
+        seen, accepted = [], []
+
+        class Read(BaseSkill):
+            name = "read_fixture"
+            description = "Fixture"
+            parameters_schema = {"type": "object"}
+
+            async def execute(self, **kwargs):
+                # Arrives while the tool batch is running.
+                accepted.append(await routes.intervene(run.id, routes.InterventionRequest(message="Only core sites")))
+                return SkillResult(status=SkillStatus.SUCCESS, data={"read": True})
+
+        class Provider:
+            async def chat_completion(self, messages, tools):
+                seen.append([(m.role, m.content) for m in messages[1:]])
+                if len(seen) == 1:
+                    yield NormalizedResponse(tool_calls=[NormalizedToolCall(call_id="one", tool_name="read_fixture", arguments={})])
+                elif len(seen) == 2:
+                    # Arrives while the answer is being written.
+                    accepted.append(await routes.intervene(run.id, routes.InterventionRequest(message="Answer in English")))
+                    yield NormalizedResponse(text_content="First answer")
+                else:
+                    yield NormalizedResponse(text_content="Second answer")
+
+        self.registry.register(Read())
+        run = await self.create()
+        async with self.sessions() as session:
+            job = await claim(session, "worker")
+        await RunWorker(self.engine, self.sessions, lambda name: Provider()).process(*job)
+        snapshot = await routes.snapshot(run.id)
+        self.assertEqual((snapshot["status"], snapshot["messages"][-1]["content"]), ("succeeded", "Second answer"))
+        self.assertEqual([message[0] for message in seen[1]], ["user", "assistant", "tool", "user"])
+        self.assertEqual(seen[1][-1][1], "Operator intervention: Only core sites")
+        self.assertEqual([message[1] for message in seen[2][-2:]], ["First answer", "Operator intervention: Answer in English"])
+        self.assertEqual([i["status"] for i in snapshot["interventions"]], ["delivered", "delivered"])
+        with self.assertRaises(HTTPException) as raised:
+            await routes.intervene(run.id, routes.InterventionRequest(message="Too late"))
+        self.assertEqual(raised.exception.status_code, 409)
+
+    async def test_restart_service_runs_only_the_approved_command_after_approval(self):
+        from connectors.ssh import SSHResult
+        from services.skills.node_health_remediate import NodeHealthRemediateSkill, RestartServiceSkill
+
+        commands = []
+
+        def ssh(skill, host, command):
+            commands.append((host, command))
+            if "State.Status" in command:
+                return SSHResult(0, "exited", "")
+            if "State.Running" in command:
+                return SSHResult(0, "true", "")
+            return SSHResult(0, "api" if command.startswith("docker restart") else '{"cpu_pct": 5.0, "mem_pct": 9.0}', "")
+
+        class Provider:
+            async def chat_completion(self, messages, tools):
+                if messages[-1].role == "tool":
+                    yield NormalizedResponse(text_content="Restarted")
+                else:
+                    yield NormalizedResponse(tool_calls=[NormalizedToolCall(call_id="one", tool_name="restart_service", arguments={"host": "node-a", "service": "api"})])
+
+        self.registry.register(RestartServiceSkill())
+        run = await self.create()
+        worker = RunWorker(self.engine, self.sessions, lambda name: Provider())
+        with patch.object(NodeHealthRemediateSkill, "_ssh_exec", ssh):
+            async with self.sessions() as session:
+                job = await claim(session, "worker")
+            await worker.process(*job)
+            self.assertEqual((await routes.snapshot(run.id))["status"], "waiting_approval")
+            self.assertFalse(any("docker restart" in command for _, command in commands))
+            await routes.approve(run.id, routes.RunApprovalRequest(call_id="one", approved=True))
+            async with self.sessions() as session:
+                job = await claim(session, "worker")
+            await worker.process(*job)
+        snapshot = await routes.snapshot(run.id)
+        self.assertEqual((snapshot["status"], snapshot["messages"][-1]["content"]), ("succeeded", "Restarted"))
+        self.assertEqual([item for item in commands if "docker restart" in item[1]], [("node-a", "docker restart api")])
+        result = json.loads(next(m["content"] for m in snapshot["messages"] if m["role"] == "tool"))
+        self.assertIn("recovered", json.dumps(result))
+
+    async def test_only_shown_instructions_are_marked_delivered_and_the_queue_is_bounded(self):
+        from services.interventions import mark_delivered
+
+        run = await self.create()  # still queued
+        ids = [(await routes.intervene(run.id, routes.InterventionRequest(message=f"Note {n}")))["intervention_id"] for n in range(5)]
+        with self.assertRaises(HTTPException) as raised:
+            await routes.intervene(run.id, routes.InterventionRequest(message="One too many"))
+        self.assertEqual(raised.exception.status_code, 429)
+        async with self.sessions() as session:
+            self.assertEqual(await mark_delivered(session, run.id, ids[:1]), 1)
+            await session.commit()
+        listed = {i["id"]: i["status"] for i in (await routes.snapshot(run.id))["interventions"]}
+        self.assertEqual(sorted(listed.values()), ["delivered"] + ["pending"] * 4)
+        self.assertEqual(listed[ids[0]], "delivered")
 
     async def test_intervention_of_a_cancelled_run_is_reported_undelivered(self):
         from services.interventions import effective_status, settle

@@ -88,11 +88,16 @@ class EventEmitter:
             iteration=iteration,
         )
 
-    def text_delta(self, content: str) -> AgentEvent:
+    def text_delta(self, content: str, iteration: int | None = None) -> AgentEvent:
+        data: dict = {"content": content}
+        if iteration is not None:
+            # Lets a client separate the text of two model steps.
+            data["iteration"] = iteration
         return AgentEvent(
             type=AgentEventType.TEXT_DELTA,
-            data={"content": content},
+            data=data,
             session_id=self.session_id,
+            iteration=iteration,
         )
 
     def final_answer(
