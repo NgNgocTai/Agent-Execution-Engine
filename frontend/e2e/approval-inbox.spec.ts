@@ -39,6 +39,30 @@ test("an approver sees live approvals with scope and expiry and can open one", a
   await expect(page.getByText("Restart api", { exact: true })).toBeVisible();
 });
 
+test("an approver decides a request from somebody else's conversation in the inbox", async ({ page }) => {
+  let pending = true;
+  const decisions: unknown[] = [];
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (path === "/api/config") return json({ providers: ["mock"], actor: { subject: "carol", roles: ["approver"] }, self_approval_allowed: false });
+    if (path === "/api/conversations") return json({ conversations: [] });
+    if (path === "/api/runs/options") return json({ skills: [], providers: [] });
+    if (path === "/api/approvals/pending") return json({ approvals: pending ? [{ ...ITEMS[0], conversation_title: null, can_open: false, blocked_reason: null, approval: { ...ITEMS[0].approval, requested_by: "alice", metrics: { cpu_pct: 97.2, mem_pct: 41 } } }] : [] });
+    if (path === "/api/runs/run-x/approve") { decisions.push(route.request().postDataJSON()); pending = false; return json({ run_id: "run-x", status: "queued", sequence: 9 }); }
+    return json({ detail: "Fixture endpoint not found" }, 404);
+  });
+  await page.goto("/");
+  const item = page.getByLabel("Approval inbox").locator("li");
+  await expect(item).toContainText("requested by alice");
+  await expect(item).toContainText("docker restart api");
+  await expect(item).toContainText("cpu_pct 97.2 · mem_pct 41");
+  await expect(item.getByRole("button", { name: "Open" })).toHaveCount(0);
+  await item.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText(/Approvals waiting/)).toHaveCount(0);
+  expect(decisions).toEqual([{ call_id: "c1", approved: true }]);
+});
+
 test("viewers and operators never see or request the inbox", async ({ page }) => {
   const backend = await fixture(page, ["viewer", "operator"]);
   await page.goto("/");

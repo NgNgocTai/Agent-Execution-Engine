@@ -46,7 +46,7 @@ export async function approveAction(
   });
 }
 
-export async function getConfig(): Promise<{ providers: string[]; actor?: { subject: string; roles: string[] } }> {
+export async function getConfig(): Promise<{ providers: string[]; actor?: { subject: string; roles: string[] }; self_approval_allowed?: boolean }> {
   return apiFetch(`/config`).then((r) => r.json());
 }
 

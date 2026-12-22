@@ -70,7 +70,7 @@ export function useChat() {
     try {
       const accepted = await startRun(text, currentProvider, conversationId, retryKey.current.key, selectedSkill);
       if (view !== generation.current) return;
-      setHistory(previous => [...previous, ...(state ? [{ ...chatMessage("assistant", state.text), toolCallCards: state.cards }] : []), chatMessage("user", text)]);
+      setHistory(previous => [...previous, ...(state ? [{ ...chatMessage("assistant", state.text), toolCallCards: state.cards, grounding: state.grounding }] : []), chatMessage("user", text)]);
       setState(emptyRun(accepted.run_id)); setRun(accepted); setConversationId(accepted.conversation_id);
       setEpoch(value => value + 1); retryKey.current = null;
     } catch (failure) { if (view === generation.current) setError((failure as Error).message); }
@@ -105,7 +105,7 @@ export function useChat() {
   const intervene = useCallback(async (text: string) => {
     if (!run) return;
     const view = generation.current;
-    try { await interveneRun(run.run_id, text); if (view === generation.current) setNotice("Accepted, not yet applied. It is shown to the model after the current tool batch and never changes the approval action; Run history shows whether it was delivered or undelivered."); }
+    try { await interveneRun(run.run_id, text); if (view === generation.current) setNotice("Accepted, not yet applied. It is shown to the model before its next step and never changes the approval action; Run history shows whether it was delivered or undelivered."); }
     catch (failure) { if (view === generation.current) setError((failure as Error).message); }
   }, [run]);
   const reconcile = useCallback(async (outcome: string, evidence: string) => {
@@ -122,7 +122,7 @@ export function useChat() {
     setState(previous => previous ? { ...previous, cards: previous.cards.map(card => card.callId === callId ? { ...card, showInput } : card) } : previous);
     setHistory(previous => previous.map(item => ({ ...item, toolCallCards: item.toolCallCards.map(card => card.callId === callId ? { ...card, showInput } : card) })));
   }, [setState]);
-  const live: ChatMessage[] = state ? [{ ...chatMessage("assistant", state.text), toolCallCards: state.cards, isStreaming: activeStatus(state.status) }] : [];
+  const live: ChatMessage[] = state ? [{ ...chatMessage("assistant", state.text), toolCallCards: state.cards, grounding: state.grounding, isStreaming: activeStatus(state.status) }] : [];
   return { messages: [...history, ...live], conversationId, currentProvider, skills, providerStatus, selectedSkill, setSelectedSkill, activeRun: run, isStreaming, send, newChat, switchProvider, toggleTab, loadConversation, approveDecision, stop,
     runStatus: state?.status || null, connection, timeline: state?.timeline || [], error: error || state?.error || null, notice, intervene, reconcile };
 }

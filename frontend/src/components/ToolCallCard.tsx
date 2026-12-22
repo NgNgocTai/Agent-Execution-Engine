@@ -1,13 +1,16 @@
 import { Wrench, Loader2, CheckCircle2, XCircle, ShieldAlert } from "lucide-react";
-import type { ToolCallCard as ToolCallCardType } from "../types";
+import type { ApprovalAccess, ToolCallCard as ToolCallCardType } from "../types";
 
 interface Props {
   card: ToolCallCardType;
   onToggleTab?: (callId: string, showInput: boolean) => void;
   onApprovalDecision?: (callId: string, approved: boolean) => void;
+  approvalAccess?: ApprovalAccess;
 }
 
-export default function ToolCallCard({ card, onToggleTab, onApprovalDecision }: Props) {
+export default function ToolCallCard({ card, onToggleTab, onApprovalDecision, approvalAccess }: Props) {
+  const canDecide = approvalAccess?.canDecide ?? true;
+  const ownRequest = Boolean(approvalAccess && !approvalAccess.selfApprovalAllowed && card.approval?.requested_by === approvalAccess.subject);
   const statusConfig = {
     loading: {
       icon: <Loader2 size={12} className="animate-spin" />,
@@ -85,14 +88,19 @@ export default function ToolCallCard({ card, onToggleTab, onApprovalDecision }: 
               </code>
             )}
           </div>
-          <div className="flex items-center gap-2 mt-4">
-            <button
+          {(ownRequest || !canDecide) && (
+            <p className="text-xs text-amber-900 mt-3">
+              Đang chờ một người duyệt khác quyết định. Trang sẽ tự cập nhật.
+            </p>
+          )}
+          {canDecide && <div className="flex items-center gap-2 mt-4">
+            {!ownRequest && <button
               type="button"
               onClick={() => onApprovalDecision?.(card.callId, true)}
               className="px-3 py-1.5 rounded-md bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-colors"
             >
               Approve
-            </button>
+            </button>}
             <button
               type="button"
               onClick={() => onApprovalDecision?.(card.callId, false)}
@@ -100,7 +108,7 @@ export default function ToolCallCard({ card, onToggleTab, onApprovalDecision }: 
             >
               Reject
             </button>
-          </div>
+          </div>}
         </div>
       )}
 

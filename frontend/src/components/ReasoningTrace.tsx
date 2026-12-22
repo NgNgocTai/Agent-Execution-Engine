@@ -1,4 +1,5 @@
-import type { ChatMessage } from "../types";
+import type { ApprovalAccess, ChatMessage } from "../types";
+import { groundingWarnings } from "../lib/grounding";
 import ThinkingBlock from "./ThinkingBlock";
 import ToolCallCard from "./ToolCallCard";
 import TextResponse from "./TextResponse";
@@ -8,6 +9,7 @@ interface Props {
   messageIndex: number;
   onToggleTab?: (callId: string, showInput: boolean) => void;
   onApprovalDecision?: (callId: string, approved: boolean) => void;
+  approvalAccess?: ApprovalAccess;
 }
 
 export default function ReasoningTrace({
@@ -15,7 +17,9 @@ export default function ReasoningTrace({
   messageIndex,
   onToggleTab,
   onApprovalDecision,
+  approvalAccess,
 }: Props) {
+  const warnings = message.isStreaming ? [] : groundingWarnings(message.grounding);
   const hasTrace =
     message.thinkingBlocks.length > 0 ||
     message.toolCallCards.length > 0 ||
@@ -60,6 +64,7 @@ export default function ReasoningTrace({
                   card={card}
                   onToggleTab={onToggleTab}
                   onApprovalDecision={onApprovalDecision}
+                  approvalAccess={approvalAccess}
                 />
               </div>
             </div>
@@ -77,6 +82,12 @@ export default function ReasoningTrace({
               <div className="ml-10">
                 <TextResponse content={message.textContent} isStreaming={message.isStreaming} />
               </div>
+            </div>
+          )}
+
+          {warnings.length > 0 && (
+            <div role="note" aria-label="Cảnh báo kiểm chứng" className="ml-10 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-1">
+              {warnings.map(warning => <p key={warning}>{warning}</p>)}
             </div>
           )}
 

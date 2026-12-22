@@ -15,7 +15,7 @@ import {
   renameConversation,
   type ConversationEntry,
 } from "../lib/api";
-import type { ProviderOption } from "../types";
+import type { ApprovalAccess, ProviderOption } from "../types";
 
 const PROVIDER_META: Record<string, ProviderOption> = {
   openai: { id: "openai", label: "OpenAI", color: "#0050cb" },
@@ -55,6 +55,7 @@ export default function ChatLayout() {
   const [providers, setProviders] = useState<ProviderOption[]>(DEFAULT_PROVIDERS);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isApprover, setIsApprover] = useState(false);
+  const [approvalAccess, setApprovalAccess] = useState<ApprovalAccess>();
 
   const handleScroll = () => {
     if (!scrollContainerRef.current) return;
@@ -108,7 +109,9 @@ export default function ChatLayout() {
         if (cancelled || !config.providers.length) return;
         const nextProviders = config.providers.map(toProviderOption);
         setIsAdmin(config.actor?.roles.includes("admin") || false);
-        setIsApprover(Boolean(config.actor?.roles.some(role => role === "admin" || role === "approver")));
+        const canDecide = Boolean(config.actor?.roles.some(role => role === "admin" || role === "approver"));
+        setIsApprover(canDecide);
+        if (config.actor) setApprovalAccess({ subject: config.actor.subject, canDecide, selfApprovalAllowed: config.self_approval_allowed ?? true });
         setProviders(nextProviders);
         if (!conversationId && !isStreaming && !config.providers.includes(currentProvider)) {
           switchProvider(config.providers[0]);
@@ -211,6 +214,7 @@ export default function ChatLayout() {
                       messageIndex={i}
                       onToggleTab={toggleTab}
                       onApprovalDecision={approveDecision}
+                      approvalAccess={approvalAccess}
                     />
                   </div>
                 )}

@@ -4,6 +4,8 @@ import { getRun, streamRun } from "../lib/runs";
 import { readSSE } from "../lib/sse";
 import { chatHistory } from "../lib/chatHistory";
 
+const APPROVAL_POLL_MS = 4000;
+
 export function useRunStream(runId: string | null, epoch: number) {
   const [state, setState] = useState<RunState | null>(null);
   const [connection, setConnection] = useState("connected");
@@ -15,6 +17,10 @@ export function useRunStream(runId: string | null, epoch: number) {
       setState(emptyRun(runId));
     }
     const abort = new AbortController();
+    const pause = (ms: number) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
     const connect = async () => {
       let attempts = 0;
       while (!abort.signal.aborted) {
@@ -26,7 +32,7 @@ export function useRunStream(runId: string | null, epoch: number) {
             const messages = chatHistory({ conversation_id: snapshot.conversation_id, provider: snapshot.provider, messages: snapshot.messages, pending_approvals: snapshot.pending_approvals });
             const assistant = messages.filter(message => message.role === "assistant").slice(-1)[0];
             cursor.current.sequence = snapshot.sequence;
-            setState({ ...emptyRun(runId), sequence: snapshot.sequence, status: snapshot.status, text: assistant?.textContent || "", cards: assistant?.toolCallCards || [] });
+            setState({ ...emptyRun(runId), sequence: snapshot.sequence, status: snapshot.status, text: assistant?.textContent || "", cards: assistant?.toolCallCards || [], grounding: snapshot.events?.find(event => event.data.grounding)?.data.grounding });
             setConnection("connected");
             if (!activeStatus(snapshot.status)) return;
             continue;
@@ -39,19 +45,26 @@ export function useRunStream(runId: string | null, epoch: number) {
             cursor.current.sequence = event.sequence;
             setState(previous => reduceRun(previous?.runId === runId ? previous : emptyRun(runId), event));
           }
-          const snapshot = await getRun(runId, abort.signal);
+          let snapshot = await getRun(runId, abort.signal);
+          // The stream ends at an approval, and somebody else may decide it.
+          let waited = false;
+          while (snapshot.status === "waiting_approval" && !(waited && snapshot.sequence > cursor.current.sequence)) {
+            setState(previous => previous ? { ...previous, status: snapshot.status } : previous);
+            await pause(APPROVAL_POLL_MS);
+            if (abort.signal.aborted) return;
+            snapshot = await getRun(runId, abort.signal);
+            waited = true;
+          }
           if (abort.signal.aborted) return;
           setState(previous => previous ? { ...previous, status: snapshot.status } : previous);
+          if (waited) { attempts = 0; continue; }
           if (!activeStatus(snapshot.status)) return;
           attempts = 0;
         } catch {
           if (abort.signal.aborted) return;
           setConnection("reconnecting");
         }
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, Math.min(1000 * 2 ** attempts++, 15000));
-          abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-        });
+        await pause(Math.min(1000 * 2 ** attempts++, 15000));
       }
     };
     void connect();

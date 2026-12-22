@@ -1,7 +1,7 @@
 import type { ToolCallCard, ApprovalRequest } from "../types";
 
 export interface RunEvent { run_id: string; sequence: number; type: string; data: Record<string, unknown> }
-export interface RunState { runId: string; sequence: number; status: string; text: string; cards: ToolCallCard[]; error: string | null; timeline: Array<{ sequence: number; type: string; label: string }> }
+export interface RunState { runId: string; sequence: number; status: string; text: string; textStep?: number; grounding?: unknown; cards: ToolCallCard[]; error: string | null; timeline: Array<{ sequence: number; type: string; label: string }> }
 export const emptyRun = (runId: string): RunState => ({ runId, sequence: 0, status: "queued", text: "", cards: [], error: null, timeline: [] });
 export const activeStatus = (status: string) => ["queued", "running"].includes(status);
 
@@ -9,7 +9,14 @@ export function reduceRun(state: RunState, event: RunEvent): RunState {
   if (event.run_id !== state.runId || !Number.isSafeInteger(event.sequence) || event.sequence <= state.sequence) return state;
   const data = event.data;
   const next = { ...state, sequence: event.sequence, cards: [...state.cards] };
-  if (event.type === "text_delta") next.text += String(data.content || "");
+  if (event.type === "text_delta") {
+    // Pieces of one model step join directly; the next step starts a new paragraph.
+    const step = typeof data.iteration === "number" ? data.iteration : state.textStep;
+    if (next.text && step !== state.textStep) next.text += "\n\n";
+    next.text += String(data.content || "");
+    next.textStep = step;
+  }
+  if (["final_answer", "error"].includes(event.type) && data.grounding) next.grounding = data.grounding;
   if (event.type === "run_status") { next.status = String(data.status); if (data.error_code) next.error = String(data.message || data.error_code); }
   if (event.type === "final_answer") next.status = "succeeded";
   if (event.type === "error") { next.status = "failed"; next.error = String(data.message || "Run failed"); }

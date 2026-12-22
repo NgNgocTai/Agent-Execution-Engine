@@ -4,9 +4,9 @@ import { runRequestBody, type ProviderStatus, type SkillOption } from "./runOpti
 
 export interface RunSummary { run_id: string; conversation_id: string; user_message_id?: number; provider: string; skill?: string; configuration?: Record<string, unknown> | null; status: string; sequence: number; error_code: string | null; created_at?: string; updated_at?: string }
 export interface InterventionView { id: string; message: string; status: "pending" | "delivered" | "undelivered"; created_at: string; delivered_at: string | null }
-export interface InboxApproval { id: number; conversation_id: string; conversation_title: string | null; run_id: string | null; call_id: string; tool_name: string; approval: { host?: string; service?: string; action?: string; command?: string }; expires_at: string; actionable: boolean }
+export interface InboxApproval { id: number; conversation_id: string; conversation_title: string | null; run_id: string | null; call_id: string; tool_name: string; approval: { host?: string; service?: string; action?: string; command?: string; requested_by?: string; metrics?: Record<string, unknown> }; expires_at: string; actionable: boolean; can_open?: boolean; blocked_reason?: "scope" | "self_approval" | null }
 export interface RunStepView { step_id: string; kind: string; status: string; started_at: string; finished_at: string | null; usage: Record<string, unknown> | null }
-export interface RunSnapshot extends RunSummary { messages: ConversationMessages["messages"]; pending_approvals: ConversationMessages["pending_approvals"]; steps?: RunStepView[]; interventions?: InterventionView[] }
+export interface RunSnapshot extends RunSummary { messages: ConversationMessages["messages"]; pending_approvals: ConversationMessages["pending_approvals"]; steps?: RunStepView[]; interventions?: InterventionView[]; events?: Array<{ sequence: number; type: string; data: Record<string, unknown> }> }
 
 async function json<T>(response: Response): Promise<T> {
   if (!response.ok) {
