@@ -7,7 +7,7 @@ import paramiko
 
 from core.config import settings
 from core.policy import approved_snapshot, target_allowed
-from services.skills.input_models import NodeHealthInput
+from services.skills.input_models import NodeHealthInput, RestartServiceInput
 from connectors.ssh import SSHConnector, SSHExecutionError, SSHResult
 from services.skills.base import BaseSkill, SkillResult, SkillStatus
 
@@ -16,6 +16,23 @@ from services.metrics_script import METRICS_SCRIPT
 # Giới hạn an toàn cho log_lines để tránh ai đó truyền số khổng lồ làm tràn context
 MAX_LOG_LINES = 1000
 DANGEROUS_ACTIONS = {"restart_docker", "restart_service"}
+
+
+def ssh_failure(host: str, exc: Exception) -> SkillResult:
+    """The node could not be measured, so nothing was decided or run."""
+    if isinstance(exc, SSHExecutionError):
+        return SkillResult(
+            status=SkillStatus.SYSTEM_ERROR,
+            data={"host": host, "error_code": exc.code},
+            error=str(exc),
+        )
+    if isinstance(exc, paramiko.AuthenticationException):
+        error = f"SSH authentication failed for {host}. Check SSH_USER/SSH_PASSWORD."
+    elif isinstance(exc, paramiko.SSHException):
+        error = f"SSH error connecting to {host}: {exc}"
+    else:
+        error = f"Failed to get metrics from {host}: {exc}"
+    return SkillResult(status=SkillStatus.SYSTEM_ERROR, data=None, error=error)
 
 
 class NodeHealthRemediateSkill(BaseSkill):
@@ -171,30 +188,8 @@ class NodeHealthRemediateSkill(BaseSkill):
 
         try:
             metrics = await asyncio.to_thread(self._get_metrics, host)
-        except SSHExecutionError as e:
-            return SkillResult(
-                status=SkillStatus.SYSTEM_ERROR,
-                data={"host": host, "error_code": e.code},
-                error=str(e),
-            )
-        except paramiko.AuthenticationException:
-            return SkillResult(
-                status=SkillStatus.SYSTEM_ERROR,
-                data=None,
-                error=f"SSH authentication failed for {host}. Check SSH_USER/SSH_PASSWORD.",
-            )
-        except paramiko.SSHException as e:
-            return SkillResult(
-                status=SkillStatus.SYSTEM_ERROR,
-                data=None,
-                error=f"SSH error connecting to {host}: {e}",
-            )
         except Exception as e:
-            return SkillResult(
-                status=SkillStatus.SYSTEM_ERROR,
-                data=None,
-                error=f"Failed to get metrics from {host}: {e}",
-            )
+            return ssh_failure(host, e)
 
         ram_high = metrics["mem_pct"] > ram_threshold
         cpu_high = metrics["cpu_pct"] > cpu_threshold
@@ -322,4 +317,75 @@ class NodeHealthRemediateSkill(BaseSkill):
                 "stderr_truncated": stderr_truncated,
                 "error_code": execution_error,
             },
+        )
+
+
+class RestartServiceSkill(NodeHealthRemediateSkill):
+    """Restart one container the user named, always through human approval.
+
+    It lives in this module so the content hash pinned in an approval covers the SSH and
+    verification code it shares with node_health_remediate.
+    """
+
+    input_model = RestartServiceInput
+
+    @property
+    def name(self) -> str:
+        return "restart_service"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Yêu cầu restart đúng một container Docker mà người dùng đã nêu tên trên một node. "
+            "Luôn dừng lại chờ người duyệt; không bao giờ tự chạy. Chỉ gọi khi người dùng yêu cầu "
+            "restart rõ ràng. Để kiểm tra sức khỏe hoặc xử lý theo ngưỡng RAM/CPU, dùng node_health_remediate."
+        )
+
+    @property
+    def parameters_schema(self) -> dict:
+        return RestartServiceInput.model_json_schema()
+
+    async def execute(self, host: str, service: str, **kwargs) -> SkillResult:
+        from services.skill_catalog import builtin_manifest
+
+        manifest = builtin_manifest(self)
+        snapshot = {
+            "tool": self.name,
+            "skill_version": manifest["version"],
+            "skill_hash": manifest["content_hash"],
+            "host": host,
+            "service": service,
+            "action": "restart_service",
+            "command": f"docker restart {shlex.quote(service)}",
+        }
+        # Checked before connecting: a request that could never be approved reads nothing.
+        if not approved_snapshot(snapshot):
+            return SkillResult(
+                status=SkillStatus.BUSINESS_ERROR,
+                data={"error_code": "POLICY_DENIED"},
+                error="Restart is outside the configured allowlist",
+            )
+        # The approver decides on the state right before the request.
+        probe = "docker inspect --format '{{.State.Status}}' " + shlex.quote(service)
+        try:
+            code, output, stderr = await asyncio.to_thread(self._ssh_exec, host, probe)
+            if code != 0:
+                return SkillResult(
+                    status=SkillStatus.BUSINESS_ERROR,
+                    data={"error_code": "SERVICE_NOT_READABLE", "host": host, "service": service},
+                    error=f"Container '{service}' could not be read on {host}: {stderr.strip()[:200] or 'docker inspect failed'}",
+                )
+            metrics = await asyncio.to_thread(self._get_metrics, host)
+        except Exception as e:
+            return ssh_failure(host, e)
+        snapshot.update(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            metrics={**metrics, "container_state": output.strip()[:40]},
+            reason="The user asked for this restart; it needs human approval before execution.",
+        )
+        return SkillResult(
+            status=SkillStatus.SUCCESS,
+            data={**snapshot, "executed": False, "approval_status": "pending"},
+            needs_approval=True,
+            approval_metadata=snapshot,
         )

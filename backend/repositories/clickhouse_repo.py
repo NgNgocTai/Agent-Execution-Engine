@@ -1,6 +1,6 @@
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import clickhouse_connect
 
@@ -34,35 +34,31 @@ class AlarmRepository:
         except Exception:
             logger.warning("Could not inspect ClickHouse settings; using server defaults")
 
-    def get_alarms(self, error_code: str, window_min: int = 10, limit: int = 50) -> tuple[list[dict], int]:
-        since = datetime.utcnow() - timedelta(minutes=window_min)
-        
-        count_query = """
+    def get_alarms(self, error_code: str, window_min: int = 10, limit: int = 50, until=None) -> tuple[list[dict], int]:
+        """Alarms of one error in the window ending now, or at `until` when given."""
+        since = (until or datetime.now(timezone.utc)) - timedelta(minutes=window_min)
+        bounds = {"code": error_code, "since": since, **({"until": until} if until else {})}
+        upper = " AND time_created <= %(until)s" if until else ""
+
+        count_query = f"""
             SELECT count(*) FROM alarm
-            WHERE error_code = %(code)s AND time_created >= %(since)s
+            WHERE error_code = %(code)s AND time_created >= %(since)s{upper}
         """
-        
-        query = """
+
+        query = f"""
             SELECT alarm_id, error_code, device_id,
                    time_created, time_solved, status,
                    severity, raw_log, description
             FROM alarm
             WHERE error_code = %(code)s
-              AND time_created >= %(since)s
+              AND time_created >= %(since)s{upper}
             ORDER BY time_created DESC
             LIMIT %(limit)s
         """
         try:
-            total_count = self._query(count_query, parameters={
-                "code": error_code,
-                "since": since,
-            }).result_rows[0][0]
+            total_count = self._query(count_query, parameters=bounds).result_rows[0][0]
 
-            result = self._query(query, parameters={
-                "code": error_code,
-                "since": since,
-                "limit": limit,
-            })
+            result = self._query(query, parameters={**bounds, "limit": limit})
             alarms = [
                 {
                     "alarm_id": row[0],
@@ -169,6 +165,46 @@ class AlarmRepository:
             }
             for row in result.result_rows
         ], total
+
+    def summarize_active_alarms(self, severity: str = "", top_n: int = 10, limit: int = 10, max_devices: int = 20000) -> dict:
+        """Network-wide active alarms, aggregated in ClickHouse: never loads the records."""
+        where = "status = 'active'" + (" AND severity = %(severity)s" if severity else "")
+        bounds = {"severity": severity} if severity else {}
+        guard = {"max_execution_time": 10}
+
+        def rows(query, **extra):
+            return self._query(query, parameters={**bounds, **extra}, settings=guard).result_rows
+
+        def counts(column, size):
+            return [
+                (row[0], row[1])
+                for row in rows(
+                    f"SELECT {column}, count() AS cnt FROM alarm WHERE {where} "
+                    f"GROUP BY {column} ORDER BY cnt DESC, {column} LIMIT %(size)s",
+                    size=size,
+                )
+            ]
+
+        total, devices, oldest, newest = rows(
+            f"SELECT count(), uniqExact(device_id), min(time_created), max(time_created) FROM alarm WHERE {where}"
+        )[0]
+        return {
+            "total": total,
+            "device_total": devices,
+            "oldest": oldest if total else None,
+            "newest": newest if total else None,
+            "by_severity": counts("severity", 20),
+            "by_error_code": counts("error_code", top_n),
+            "by_device": counts("device_id", max_devices),
+            "latest": [
+                {"alarm_id": row[0], "error_code": row[1], "device_id": row[2], "severity": row[3], "time_created": str(row[4])}
+                for row in rows(
+                    "SELECT alarm_id, error_code, device_id, severity, time_created "
+                    f"FROM alarm WHERE {where} ORDER BY time_created DESC, alarm_id LIMIT %(size)s",
+                    size=limit,
+                )
+            ] if limit else [],
+        }
 
     def describe_tables(self, tables: list[str]) -> list[dict]:
         """Column metadata of the given tables in the configured database only."""

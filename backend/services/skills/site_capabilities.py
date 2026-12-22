@@ -2,6 +2,7 @@
 
 from services.connectors import ConnectorUnavailable  # noqa: F401  (propagates)
 from services.site_capabilities import (
+    network_alarms,
     SiteAmbiguous,
     SiteError,
     site_alarms,
@@ -9,7 +10,7 @@ from services.site_capabilities import (
     site_list,
 )
 from services.skills.base import BaseSkill, SkillResult, SkillStatus
-from services.skills.input_models import SiteInput, SiteListInput
+from services.skills.input_models import NetworkAlarmInput, SiteInput, SiteListInput
 
 
 def site_failure(exc: SiteError):
@@ -74,6 +75,37 @@ class SiteAlarmOverviewSkill(BaseSkill):
     async def execute(self, site: str, limit: int = 50, **kwargs) -> SkillResult:
         try:
             data = await site_alarms(self.hub, site, limit)
+        except SiteError as exc:
+            return site_failure(exc)
+        return SkillResult(status=SkillStatus.SUCCESS, data=data)
+
+
+class NetworkAlarmOverviewSkill(BaseSkill):
+    input_model = NetworkAlarmInput
+
+    def __init__(self, hub) -> None:
+        self.hub = hub
+
+    @property
+    def name(self) -> str:
+        return "network_alarm_overview"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Alarms that are active across the whole network, whatever their age: total, by "
+            "severity, and the error codes, devices and sites with the most, plus the newest "
+            "records. Use it for questions about the network as a whole; use site_alarm_overview "
+            "for one site and alarm_statistics for a time window. Needs access to every site."
+        )
+
+    @property
+    def parameters_schema(self) -> dict:
+        return NetworkAlarmInput.model_json_schema()
+
+    async def execute(self, severity: str = "", top_n: int = 10, limit: int = 10, **kwargs) -> SkillResult:
+        try:
+            data = await network_alarms(self.hub, severity, top_n, limit)
         except SiteError as exc:
             return site_failure(exc)
         return SkillResult(status=SkillStatus.SUCCESS, data=data)

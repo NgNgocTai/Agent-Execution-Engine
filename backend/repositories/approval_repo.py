@@ -121,21 +121,20 @@ class ApprovalRepository:
         return [self.to_dict(approval) for approval in result.scalars()]
 
     async def list_pending_for_actor(self, limit: int = 100) -> list[dict]:
-        """Live approvals in conversations the caller may see, soonest expiry first.
+        """Live approvals the caller owns or whose target is in their scope.
 
-        Ownership follows ConversationRepository.get: admins see all, everyone
-        else only their own conversations. actionable says whether the caller's
-        host/service scope would let them approve it; the decision endpoint
-        checks this again, so the flag is a hint, never an authorization.
+        Soonest expiry first. Another person's request exposes only the action to
+        decide on, not their conversation or its title. actionable and
+        blocked_reason are hints; the decision endpoint checks them again.
         """
         from core.auth import principal
-        from core.policy import target_allowed
+        from core.policy import self_approval, target_allowed
         from repositories.models import Conversation
         from repositories.run_models import Run
 
         actor = principal()
         query = (
-            select(PendingApproval, Conversation.title)
+            select(PendingApproval, Conversation.title, Conversation.owner_id)
             .join(Conversation, Conversation.id == PendingApproval.conversation_id)
             .where(
                 PendingApproval.status == "pending",
@@ -143,11 +142,20 @@ class ApprovalRepository:
                 Conversation.deleted_at.is_(None),
             )
             .order_by(PendingApproval.expires_at, PendingApproval.id)
-            .limit(limit)
+            # The scope lives in JSON, so it is filtered below. Requests expire
+            # within minutes; the cap only bounds a pathological backlog.
+            .limit(1000)
         )
-        if "admin" not in actor.roles:
-            query = query.where(Conversation.owner_id == actor.subject)
-        rows = (await self.session.execute(query)).all()
+        rows = []
+        for approval, title, owner in (await self.session.execute(query)).all():
+            metadata = json.loads(approval.approval_metadata)
+            in_scope = target_allowed(
+                metadata.get("host", ""), metadata.get("service", ""), write=True
+            )
+            can_open = "admin" in actor.roles or owner == actor.subject
+            if can_open or in_scope:
+                rows.append((approval, title if can_open else None, can_open, in_scope))
+        rows = rows[:limit]
         runs = {}
         if rows:
             waiting = await self.session.execute(
@@ -158,18 +166,45 @@ class ApprovalRepository:
             )
             runs = dict(waiting.all())
         items = []
-        for approval, title in rows:
+        for approval, title, can_open, in_scope in rows:
             item = self.to_dict(approval)
-            metadata = item["approval"]
+            blocked = (
+                "scope"
+                if not in_scope
+                else "self_approval"
+                if self_approval(item["approval"])
+                else None
+            )
             item.update(
                 conversation_title=title,
                 run_id=runs.get(approval.conversation_id),
-                actionable=target_allowed(
-                    metadata.get("host", ""), metadata.get("service", ""), write=True
-                ),
+                can_open=can_open,
+                actionable=blocked is None,
+                blocked_reason=blocked,
             )
             items.append(item)
         return items
+
+    async def in_scope_for_actor(self, conversation_id: str, call_id: str) -> bool:
+        """Whether an approver may decide a request made in someone else's conversation."""
+        from core.policy import target_allowed
+        from repositories.models import Conversation
+
+        raw = await self.session.scalar(
+            select(PendingApproval.approval_metadata)
+            .join(Conversation, Conversation.id == PendingApproval.conversation_id)
+            .where(
+                PendingApproval.conversation_id == conversation_id,
+                PendingApproval.call_id == call_id,
+                Conversation.deleted_at.is_(None),
+            )
+        )
+        if raw is None:
+            return False
+        metadata = json.loads(raw)
+        return target_allowed(
+            metadata.get("host", ""), metadata.get("service", ""), write=True
+        )
 
     async def resolve(
         self,

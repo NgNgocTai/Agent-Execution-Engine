@@ -107,6 +107,7 @@ class IsolationTest(unittest.IsolatedAsyncioTestCase):
                 "site_list",
                 "site_inventory",
                 "site_alarm_overview",
+                "network_alarm_overview",
                 "schema_catalog",
             },
         )

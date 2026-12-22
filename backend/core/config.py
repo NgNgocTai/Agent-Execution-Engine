@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     sandbox_image: str = ""
     skill_validation_timeout_seconds: float = Field(default=120, ge=5, le=300)
     builtin_skills_directory: str = ""
+    # With bearer identities the person who requested a command may not approve it.
+    # Enable only where a single person operates the deployment.
+    approval_allow_self: bool = False
+    approval_expiry_seconds: int = Field(default=300, ge=60, le=3600)
+    worker_concurrency: int = Field(default=4, ge=1, le=32)
     max_active_runs_per_actor: int = Field(default=4, ge=1, le=100)
     fixture_delay_seconds: float = Field(default=0, ge=0, le=10)
     tool_output_max_bytes: int = Field(default=16384, ge=1024, le=65536)

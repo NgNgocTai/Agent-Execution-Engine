@@ -3,6 +3,7 @@ import logging
 import re
 
 from services.skills.base import BaseSkill, SkillResult, SkillStatus
+from services.skills.alarm_window import LATEST_ALARM, NOW, WINDOW_END_SCHEMA, NoAlarmRecords, resolve_window
 from services.skills.input_models import AlarmEnrichmentInput
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ class NocAlarmEnrichmentSkill(BaseSkill):
                     "description": "Cửa sổ thời gian (phút). Mặc định 10.",
                     "default": 10,
                 },
+                "window_end": WINDOW_END_SCHEMA,
                 "custom_patterns": {
                     "type": "object",
                     "description": (
@@ -121,6 +123,7 @@ class NocAlarmEnrichmentSkill(BaseSkill):
         alarm_type: str = "",
         window_min: int = 10,
         custom_patterns: dict | None = None,
+        window_end: str = NOW,
         **kwargs,
     ) -> SkillResult:
         if not alarm_type or not alarm_type.strip():
@@ -142,12 +145,17 @@ class NocAlarmEnrichmentSkill(BaseSkill):
 
         error_code = error_info["error_code"]
 
-        alarms, total_alarms = await asyncio.to_thread(self.alarm_repo.get_alarms, error_code, window_min, limit=50)
+        try:
+            window = await resolve_window(self.alarm_repo, window_min, window_end)
+        except NoAlarmRecords as exc:
+            return SkillResult(status=SkillStatus.BUSINESS_ERROR, data=None, error=str(exc))
+        until = {"until": window.query_end} if window.query_end else {}
+        alarms, total_alarms = await asyncio.to_thread(self.alarm_repo.get_alarms, error_code, window_min, limit=50, **until)
         if not alarms:
             return SkillResult(
                 status=SkillStatus.BUSINESS_ERROR,
                 data=None,
-                error=f"Không có cảnh báo '{alarm_type}' trong {window_min} phút qua.",
+                error=await self._no_alarms(alarm_type, window),
             )
 
         # Gộp pattern mặc định + custom_patterns (custom đè lên mặc định nếu trùng tên)
@@ -242,8 +250,28 @@ class NocAlarmEnrichmentSkill(BaseSkill):
                 "alarm_type": alarm_type,
                 "error_info": error_info,
                 "window_min": window_min,
+                "window": window.describe(),
                 "note": " ".join(note_parts) if note_parts else None,
             },
+        )
+
+    async def _no_alarms(self, alarm_type, window) -> str:
+        if window.basis != NOW:
+            return (
+                f"Không có cảnh báo '{alarm_type}' trong {window.minutes} phút trước alarm mới nhất "
+                f"của nguồn ({window.end.isoformat()})."
+            )
+        message = f"Không có cảnh báo '{alarm_type}' trong {window.minutes} phút qua."
+        try:
+            latest = await resolve_window(self.alarm_repo, window.minutes, LATEST_ALARM)
+        except Exception:
+            return message  # an extra hint must not turn an empty result into a failure
+        if latest.end >= window.start:
+            return message
+        return message + (
+            f" Bản ghi mới nhất của toàn bộ nguồn là {latest.end.isoformat()}, cũ hơn cửa sổ: nguồn có thể đã "
+            "ngừng cập nhật, không được kết luận là mạng không có cảnh báo. Để xem giai đoạn có dữ liệu, "
+            "gọi lại với window_end='latest_alarm'."
         )
 
     @staticmethod

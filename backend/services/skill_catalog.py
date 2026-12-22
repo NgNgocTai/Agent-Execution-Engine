@@ -23,6 +23,9 @@ BUILTIN_SKILL_NAMES = (
     "site_alarm_overview",
     "schema_catalog",
     "site_list",
+    "network_alarm_overview",
+    "ping_node",
+    "restart_service",
 )
 SHORT_DESCRIPTION = 600
 
@@ -63,10 +66,12 @@ def builtin_manifest(skill):
         "input_schema": schema,
         "instructions": instructions,
         "risk": "approval_required"
-        if skill.name == "node_health_remediate"
+        if skill.name in {"node_health_remediate", "restart_service"}
         else "read_only",
         "connector_permissions": {
             "node_health_remediate": ["ssh"],
+            "restart_service": ["ssh"],
+            "network_alarm_overview": ["alarms", "inventory"],
             "alarm_statistics": ["alarms", "inventory"],
             "device_inventory_lookup": ["inventory", "alarms"],
             "noc_alarm_enrichment": ["alarms", "inventory"],

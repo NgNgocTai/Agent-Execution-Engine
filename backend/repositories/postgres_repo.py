@@ -63,6 +63,15 @@ class DeviceRepository:
         )
         return [dict(row) for row in rows], int(total)
 
+    async def device_stations(self, device_ids: list[str]) -> dict[str, dict]:
+        """Name and station of each known device id."""
+        rows = await self._pool.fetch(
+            "SELECT d.device_id, d.name, s.station_id, s.name AS station_name FROM device d "
+            "JOIN station s ON s.station_id = d.station_id WHERE d.device_id = ANY($1::text[])",
+            list(device_ids),
+        )
+        return {row["device_id"]: dict(row) for row in rows}
+
     async def list_station_devices(self, station_id: str, limit: int) -> list[dict]:
         rows = await self._pool.fetch(
             "SELECT d.device_id, d.name, d.device_type, d.ip_address, "

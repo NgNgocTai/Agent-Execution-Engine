@@ -162,6 +162,82 @@ async def site_alarms(hub, key, limit=50, actor=None):
     }
 
 
+NETWORK_MAX_DEVICES = 20000
+
+
+async def network_alarms(hub, severity="", top_n=10, limit=10, actor=None):
+    """Active alarms of the whole network. Totals cannot be split by site scope, so a
+    site-restricted principal is refused before any query."""
+    import asyncio
+    from collections import Counter
+
+    from services.connectors import ConnectorUnavailable
+    from services.skills.alarm_names import INVENTORY_DOWN_NOTE, lookup, shares
+
+    actor = actor or principal()
+    if "admin" not in actor.roles and "*" not in actor.sites:
+        raise SiteForbidden("Network-wide alarms need access to every site; use site_alarm_overview for one site")
+    raw = await asyncio.to_thread(
+        hub.alarms.summarize_active_alarms, severity, top_n, limit, NETWORK_MAX_DEVICES
+    )
+    by_device = raw["by_device"]
+    result = {
+        "scope": "whole_network",
+        "severity_filter": severity or None,
+        "active_alarm_count": raw["total"],
+        "affected_device_count": raw["device_total"],
+        "by_severity": dict(raw["by_severity"]),
+        "by_severity_pct": shares(dict(raw["by_severity"]), raw["total"]),
+        "oldest_active": str(raw["oldest"]) if raw["oldest"] else None,
+        "latest_alarms": raw["latest"],
+        "data_status": "ok" if raw["total"] else "no_active_alarms",
+        "provenance": _provenance("alarms", "inventory"),
+    }
+    if raw["newest"]:
+        # Read by the evidence layer as the observation time, with its age warning.
+        result["newest_active"] = {"time_created": str(raw["newest"])}
+    codes = [code for code, _ in raw["by_error_code"]]
+    errors, names_ok = await lookup(hub.devices.get_error_by_code, codes)
+    devices = {}
+    if names_ok and by_device:
+        try:
+            devices = await hub.devices.device_stations([device for device, _ in by_device])
+        except ConnectorUnavailable:
+            names_ok = False
+    result["top_error_codes"] = [
+        {"error_code": code, "name": errors.get(code, {}).get("name"), "count": count}
+        for code, count in raw["by_error_code"]
+    ]
+    result["top_devices"] = [
+        {
+            "device_id": device,
+            "name": devices.get(device, {}).get("name"),
+            "station_id": devices.get(device, {}).get("station_id"),
+            "count": count,
+        }
+        for device, count in by_device[:top_n]
+    ]
+    if not names_ok:
+        return {**result, "top_sites": None, "inventory_source": "unavailable", "note": INVENTORY_DOWN_NOTE}
+    sites, labels, unmapped = Counter(), {}, 0
+    for device, count in by_device:
+        station = devices.get(device)
+        if station is None:
+            unmapped += count
+            continue
+        sites[station["station_id"]] += count
+        labels[station["station_id"]] = station["station_name"]
+    result["top_sites"] = [
+        {"station_id": station, "name": labels[station], "count": count}
+        for station, count in sorted(sites.items(), key=lambda item: (-item[1], str(item[0])))[:top_n]
+    ]
+    if unmapped:
+        result["alarms_without_known_site"] = unmapped
+    if raw["device_total"] > len(by_device):
+        result["note"] = f"Xếp hạng trạm chỉ tính {len(by_device)} thiết bị nhiều alarm nhất."
+    return result
+
+
 async def _alarms(hub, ids, limit):
     import asyncio
 

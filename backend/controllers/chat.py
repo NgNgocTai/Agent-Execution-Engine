@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from core.event_emitter import EventEmitter
-from core.policy import approved_snapshot
+from core.policy import REMEDIATION_TOOLS, approved_snapshot, self_approval, separate_approver_required
 from core.auth import require
 from core.redaction import redact
 from core.config import settings
@@ -243,7 +243,8 @@ def _approval_response(conversation_id, call_id, tool_name, approved, tool_resul
 async def config():
     actor = require("viewer", "operator", "approver", "skill_reviewer")
     return {"providers": ["mock"] if settings.data_mode == "fixture" else AVAILABLE_PROVIDERS,
-            "actor": {"subject": actor.subject, "roles": sorted(actor.roles)}}
+            "actor": {"subject": actor.subject, "roles": sorted(actor.roles)},
+            "self_approval_allowed": not separate_approver_required()}
 
 
 @router.get("/conversations/{conversation_id}/messages")
@@ -295,8 +296,9 @@ async def approve_action(req: ApprovalDecisionRequest):
         repo = ConversationRepository(session)
         approval_repo = ApprovalRepository(session)
 
-        conversation = await repo.get(req.conversation_id)
-        if not conversation:
+        if not await repo.get(req.conversation_id) and not await approval_repo.in_scope_for_actor(
+            req.conversation_id, req.call_id
+        ):
             raise HTTPException(status_code=404, detail="Conversation not found")
 
         approval = await approval_repo.get(req.conversation_id, req.call_id)
@@ -328,6 +330,10 @@ async def approve_action(req: ApprovalDecisionRequest):
 
         metadata = json.loads(approval.approval_metadata)
         if req.approved:
+            if self_approval(metadata):
+                await audit(session, "approval.denied", req.call_id, {"reason": "self_approval"})
+                await session.commit()
+                raise HTTPException(403, "The person who requested this action cannot approve it; another approver must decide")
             active_run = await session.scalar(select(Run).where(Run.conversation_id == req.conversation_id, Run.active_key.is_not(None)))
             if active_run:
                 from services.run_configuration import load_configuration
@@ -345,7 +351,7 @@ async def approve_action(req: ApprovalDecisionRequest):
             host = metadata.get("host")
             if not command or not host:
                 raise HTTPException(status_code=400, detail="Approval is missing command or host")
-            if approval.tool_name != "node_health_remediate":
+            if approval.tool_name not in REMEDIATION_TOOLS or approval.tool_name != metadata.get("tool", "node_health_remediate"):
                 raise HTTPException(status_code=400, detail="Unsupported remediation tool")
             if not approved_snapshot(metadata):
                 await audit(session, "approval.denied", req.call_id, {"reason": "policy"})
