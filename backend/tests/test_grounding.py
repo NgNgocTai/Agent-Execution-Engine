@@ -133,6 +133,36 @@ class AnswerCheckTest(unittest.TestCase):
         self.assertEqual(len(report["unsupported_numbers"]), 10)
 
 
+class NumberFormTest(unittest.TestCase):
+    DATA = (
+        '{"data": {"total": 2840000, "cpu": 93.66, "ratio": 0.96, "count": 1, "half": 0.125, "ports": [12, 15, 18], '
+        '"at": "2026-06-30T23:59:17", "host": "eNB4471", "ip": "10.211.140.16"}, "evidence": {"evidence_id": "%s"}}' % EV
+    )
+
+    def unsupported(self, text):
+        return check_answer(f"{text} [{EV}]", [tool(self.DATA)], "")["unsupported_numbers"]
+
+    def test_the_same_value_in_another_notation_is_supported(self):
+        for text in ("2.840.000 bản ghi", "2,840,000 records", "93,66%", "93.7%", "93,7%", "94%", "96%", "0,13",
+                     "lúc 23:59:17 ngày 30/06/2026", "trạm 4471", "cổng 12,15,18", "IP 10.211.140.16"):
+            with self.subTest(text):
+                self.assertEqual(self.unsupported(text), [])
+
+    def test_different_values_are_still_reported(self):
+        for text, reported in (("2.850.000 bản ghi", "2.850.000"), ("93,5%", "93,5"), ("97%", "97"), ("100%", "100"),
+                               ("cổng 12,15,19", "12,15,19"), ("IP 10.211.140.99", "10.211.140.99")):
+            with self.subTest(text):
+                self.assertEqual(self.unsupported(text), [reported])
+
+    def test_large_results_are_checked_quickly(self):
+        import time
+
+        pool = " ".join(f"{i}.{i % 997:03d}" for i in range(20000))
+        started = time.perf_counter()
+        check_answer(" ".join(f"{i},7" for i in range(3000)) + f" [{EV}]", [tool(self.DATA), tool(pool)], "")
+        self.assertLess(time.perf_counter() - started, 3)
+
+
 class RecordingExecutor:
     async def execute_call(self, call):
         return SkillResult(
