@@ -24,7 +24,7 @@ REPORT_DIR ?= .check-results/evals
 
 .PHONY: help install lint test eval check \
 	lint-frontend typecheck test-frontend build-frontend e2e check-frontend \
-	up down logs ps migrate clean
+	up up-sandbox down logs ps migrate clean
 
 help: ## Show this list
 	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-16s %s\n", $$1, $$2}'
@@ -78,8 +78,11 @@ STACK := DATA_MODE=$(STACK_DATA_MODE) NOC_WEB_PORT=$(WEB_PORT) $(COMPOSE) --env-
 up: ## Build and start the fixture stack on http://localhost:8080 (WEB_PORT=... to change)
 	$(STACK) up --build --detach
 
+up-sandbox: ## Same stack plus the isolated daemon that uploaded skills need (privileged container)
+	$(STACK) -f compose.yml -f compose.sandbox.yml up --build --detach
+
 down: ## Stop the development stack (keeps the database volume)
-	$(STACK) down
+	$(STACK) -f compose.yml -f compose.sandbox.yml down
 
 logs: ## Follow stack logs
 	$(STACK) logs -f

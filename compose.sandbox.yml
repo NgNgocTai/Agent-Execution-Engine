@@ -1,0 +1,76 @@
+# Adds the daemon that uploaded skills need, on top of the default stack:
+#   docker compose -f compose.yml -f compose.sandbox.yml up --build      (or: make up-sandbox)
+#
+# Skills run inside this separate daemon, never on the host's. Docker-in-Docker needs a
+# privileged container, which shares the host kernel: use a separate machine or VM for
+# untrusted uploads in production (operations/runbook.txt).
+
+x-sandbox-client: &sandbox-client
+  SANDBOX_IMAGE: ${SANDBOX_IMAGE:-python@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f824196b0ae4db6d462c84e51f}
+  DOCKER_HOST: tcp://docker:2376 # a name in the daemon's generated certificate
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: /certs/client
+
+services:
+  sandboxd:
+    image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+    privileged: true
+    environment: {DOCKER_TLS_CERTDIR: /certs}
+    volumes:
+      - sandbox_ca:/certs/ca
+      - sandbox_client:/certs/client
+      - sandbox_data:/var/lib/docker
+    networks:
+      sandbox: {aliases: [docker]}
+    healthcheck:
+      test: [CMD, docker, --host, "unix:///var/run/docker.sock", info]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 1024
+    restart: unless-stopped
+
+  # Runs once per start: pulls the image and gives the application user its own copy of the
+  # client certificate. The daemon must keep owning the originals or it cannot restart.
+  sandbox-setup:
+    image: docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
+    environment: *sandbox-client
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        docker image inspect "$$SANDBOX_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$$SANDBOX_IMAGE"
+        cd /certs/client
+        rm -f /certs/app/*.pem
+        cp ca.pem cert.pem key.pem /certs/app/
+        chmod 0400 /certs/app/*.pem
+        chown 65532:65532 /certs/app/*.pem
+    volumes: [sandbox_client:/certs/client:ro, sandbox_app:/certs/app]
+    networks: [sandbox]
+    depends_on:
+      sandboxd: {condition: service_healthy}
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+
+  backend: &sandbox-user
+    environment: *sandbox-client
+    volumes: [sandbox_app:/certs/client:ro]
+    networks: [default, sandbox]
+    depends_on:
+      sandbox-setup: {condition: service_completed_successfully}
+
+  worker: *sandbox-user
+
+networks:
+  # The daemon can reach neither the control database nor the web server.
+  sandbox: {}
+
+volumes:
+  sandbox_ca:
+  sandbox_client:
+  sandbox_app:
+  sandbox_data:

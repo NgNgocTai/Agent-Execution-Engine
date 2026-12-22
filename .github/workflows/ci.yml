@@ -50,6 +50,10 @@ jobs:
             backend/requirements.lock.txt
       - name: Install dependencies
         run: python -m pip install -r backend/requirements-dev.txt
+      - name: Validate Compose files
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yml -f compose.sandbox.yml config --quiet
       - name: Lint backend
         run: python -m ruff check backend
       - name: Run unit and PostgreSQL integration tests

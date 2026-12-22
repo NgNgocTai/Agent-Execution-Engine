@@ -486,7 +486,14 @@ Uploaded skills need a sandbox daemon
 -------------------------------------
 The default Compose stack sets no SANDBOX_IMAGE and gives backend/worker no Docker
 daemon, so an uploaded skill fails analysis with SANDBOX_UNAVAILABLE and can never be
-approved. Configure the dedicated TLS daemon described above. Verified locally with a
+approved. For development and single-host installs, "make up-sandbox" adds one
+(compose.sandbox.yml): a docker:28-dind service on its own network, TLS with generated
+certificates, no published port, and a setup step that pulls SANDBOX_IMAGE (default: the
+Python image of the backend) and lets UID 65532 read the client key. The first start needs
+access to Docker Hub. Docker-in-Docker requires a privileged container that shares the host
+kernel, and whoever controls the backend controls that daemon: for untrusted uploads in
+production run the daemon on a separate machine as described above and set DOCKER_HOST,
+DOCKER_TLS_VERIFY, DOCKER_CERT_PATH and SANDBOX_IMAGE yourself. Verified locally with a
 docker:28-dind daemon (reached by its certificate name "docker", client certs mounted
 read-only and readable by UID 65532, image pre-pulled inside it): ran-kpi-triage and
 core-link-impact passed sandbox smoke, self-review was refused (403), a second reviewer
