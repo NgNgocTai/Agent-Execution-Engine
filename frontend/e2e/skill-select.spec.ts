@@ -30,8 +30,8 @@ async function fixture(page: Page, options = OPTIONS) {
 }
 
 async function ask(page: Page, text: string) {
-  await page.locator("textarea").fill(text);
-  await page.locator("textarea").press("Enter");
+  await page.getByLabel("Câu hỏi").fill(text);
+  await page.getByLabel("Câu hỏi").press("Enter");
 }
 
 test("auto omits skill and a chosen skill is sent exactly as selected", async ({ page }) => {
@@ -42,7 +42,7 @@ test("auto omits skill and a chosen skill is sent exactly as selected", async ({
   await ask(page, "First question");
   await expect.poll(() => bodies.length).toBe(1);
   expect("skill" in bodies[0]).toBe(false);
-  await expect(page.locator("textarea")).toBeEnabled({ timeout: 10000 });
+  await expect(page.getByLabel("Câu hỏi")).toBeEnabled({ timeout: 10000 });
   await selector.selectOption("alarm_statistics");
   await ask(page, "Second question");
   await expect.poll(() => bodies.length).toBe(2);
@@ -52,7 +52,7 @@ test("auto omits skill and a chosen skill is sent exactly as selected", async ({
 test("the selector is hidden when the server offers no real choice", async ({ page }) => {
   await fixture(page, [OPTIONS[0]]);
   await page.goto("/");
-  await expect(page.locator("textarea")).toBeVisible();
+  await expect(page.getByLabel("Câu hỏi")).toBeVisible();
   await expect(page.getByLabel("Skill")).toHaveCount(0);
 });
 
@@ -77,9 +77,9 @@ test("a provider without a server key is shown as unavailable and cannot start a
     skills: OPTIONS, providers: [{ id: "mock", model: "mock-model", available: false, reason: "No API key configured on the server" }] }) }));
   await page.goto("/");
   await expect(page.getByRole("alert").filter({ hasText: "unavailable" })).toBeVisible();
-  await page.locator("textarea").fill("Question");
+  await page.getByLabel("Câu hỏi").fill("Question");
   await expect(page.locator("button").filter({ has: page.locator("svg.lucide-send") })).toBeDisabled();
-  await page.locator("textarea").press("Enter");
+  await page.getByLabel("Câu hỏi").press("Enter");
   await expect.poll(() => bodies.length).toBe(0);
 });
 

@@ -45,8 +45,8 @@ async function fixture(page: Page, approval = false, snapshotOnly = false, confi
 
 async function send(page: Page) {
   await page.goto("/");
-  await page.locator("textarea").fill("Fixture request");
-  await page.locator("textarea").press("Enter");
+  await page.getByLabel("Câu hỏi").fill("Fixture request");
+  await page.getByLabel("Câu hỏi").press("Enter");
 }
 
 test("reload and reconnect restore the run without duplicate text", async ({ page }) => {

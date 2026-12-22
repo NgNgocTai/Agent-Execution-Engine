@@ -66,7 +66,7 @@ test("an approver decides a request from somebody else's conversation in the inb
 test("viewers and operators never see or request the inbox", async ({ page }) => {
   const backend = await fixture(page, ["viewer", "operator"]);
   await page.goto("/");
-  await expect(page.locator("textarea")).toBeVisible();
+  await expect(page.getByLabel("Câu hỏi")).toBeVisible();
   await expect(page.getByText(/Approvals waiting/)).toHaveCount(0);
   expect(backend.inboxCalls()).toBe(0);
 });

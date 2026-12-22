@@ -57,6 +57,7 @@ export default function ChatInput({ onSend, isStreaming, currentProvider, onSwit
       <div className="max-w-[800px] mx-auto relative group">
         <textarea
           ref={textareaRef}
+          aria-label="Câu hỏi"
           className="w-full bg-white border border-[#e2e2e2] rounded-[24px] pl-6 pr-32 py-4 focus:outline-none focus:ring-2 focus:ring-[#0050cb]/20 focus:border-[#0050cb] transition-all shadow-sm resize-none overflow-hidden text-[15px] disabled:opacity-50"
           placeholder={isStreaming ? "Đang xử lý..." : "Hỏi về tình trạng mạng..."}
           rows={1}
