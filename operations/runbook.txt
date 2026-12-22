@@ -1,0 +1,535 @@
+NOC Agent upgrade operations
+============================
+
+Local checks
+------------
+scripts\check_all.bat
+scripts\check_all.bat -IncludeBrowser
+scripts\check_browser.ps1
+scripts\smoke_upgrade.ps1
+
+The main checks run without production dotenv, provider credentials or a live
+NOC node. PostgreSQL integration requires APPROVAL_TEST_POSTGRES_URL pointing to
+localhost/noc_agent_approval_test; tests use isolated UUID schemas. Actual
+sandbox tests require SANDBOX_TEST_IMAGE set to a pre-pulled reviewed digest.
+Reports/logs are written under .check-results (ignored by Git).
+
+Development stack
+-----------------
+make up   (or: DATA_MODE=fixture docker compose --env-file .env.example up --build --detach)
+Open http://localhost:8080. DATA_MODE=fixture must be set in the shell: .env.example
+sets DATA_MODE=live and --env-file feeds interpolation, so plain `docker compose
+--env-file .env.example up` runs LIVE mode with fake credentials. The stack uses
+an external worker and a dedicated PostgreSQL control database. The mock UI
+does not represent live network state. Ports bind to localhost. The old
+backend/docker-compose.yml is retained for compatibility; prefer root compose.yml.
+
+Production prerequisites
+------------------------
+Provide a private runtime env file and run Compose with an explicit --env-file.
+Set DEPLOYMENT_MODE=production, DATA_MODE=live, WORKER_MODE=external,
+AUTH_MODE=bearer, explicit CORS origins and a PostgreSQL+asyncpg DATABASE_URL.
+The root Compose DSN uses CONTROL_DATABASE_*; set a private non-demo password.
+Set NOC_RUNTIME_ENV_FILE to the private runtime file. Configure inventory/alarm
+DSNs independently; they are not the control database. Terminate HTTPS at the
+organization ingress. No production deployment is performed by the check scripts.
+
+Generate opaque credentials locally with backend/scripts/create_principal.py.
+Store raw tokens privately, configure only principal digests/roles/scopes, and
+rotate by replacing the configured digest. Local mode is development-only.
+Subjects own conversations; admin can inspect all owners. A scoped principal
+can use SSH only on its host/service scope. Alarm/inventory aggregate tools are
+denied for restricted host scopes until a row-scoped data adapter is provided;
+hosts=["*"] explicitly grants aggregate-data access. Header-supplied identities
+and requested_by fields are never authorization sources. This is a bearer auth
+layer, not an organization SSO/JWKS integration.
+
+SSH/remediation
+---------------
+Verify fingerprints independently, mount known_hosts/key files read-only and
+configure SSH_KNOWN_HOSTS/SSH_KEY_PATH to container paths. Do not enable auto-add
+in production. Set exact SSH_ALLOWED_HOSTS and SSH_ALLOWED_SERVICES.
+ALLOW_DOCKER_RESTART is a separate opt-in. No allowlist means no remediation.
+Per-host guards serialize approvals across conversations and impose cooldown.
+Known exit status and post-check recovery are distinct. Closing SSH cannot
+retract a command that reached the node. Timeout, disconnect, lost worker or
+lost persistence may require reconciliation; do not retry the command manually
+until the remote outcome has been checked.
+
+Unknown execution
+-----------------
+Wait for the possible native dispatch window to close, inspect the node/service
+and record evidence. Reconciliation inside that window returns a retry delay.
+An admin can use the Run status
+panel to reconcile an unknown run. The backend records the observation and
+releases the run without rerunning or resuming its command. Cooldown still
+applies. For a legacy approval without a run, an admin can inspect
+GET /api/operations/approvals/{conversation_id}/{call_id} and record verified
+evidence with POST to the same path plus /reconcile. Do not edit status merely
+to enable retry. A dispatch deadline does not prove the remote command stopped;
+the operator must verify the remote outcome and any still-running process.
+
+Database release and legacy adoption
+-----------------------------------
+Stop writers before cutover. Take and verify a separate backup before adopting
+the legacy three-table schema. Do not run against the only copy of production.
+
+python backend/scripts/control_database.py backup-sqlite --source OLD.db --backup BACKUP.db
+python backend/scripts/control_database.py adopt-sqlite --source OLD.db --backup BACKUP.db --maintenance
+
+Production startup checks the Alembic revision; migrations run once as the
+Compose migrate service/release job. Development startup upgrades only a fresh
+or already versioned DB. Unversioned legacy DBs require explicit adoption.
+
+To copy the original three-table SQLite schema into an EMPTY PostgreSQL control
+database, set the destination DATABASE_URL and run:
+python backend/scripts/control_database.py cutover-postgres --source OLD.db --backup BACKUP.db --owner SUBJECT --maintenance
+
+The tool rejects nonempty destinations and sources containing run history;
+it does not silently discard new tables or merge two writers. IDs are preserved,
+pending approvals expire, uncertain approvals remain blocked, and sequences are
+reset. Review owner assignment and counts before switching DSNs. Keep the old
+backup unchanged. After new writes on PostgreSQL, rollback requires reconciling
+those writes; changing the DSN back is not a valid rollback by itself.
+
+PostgreSQL backup/restore
+------------------------
+Use pg_dump --format=custom and pg_restore into a separate empty database.
+Compare conversation/message/run/event/audit counts, sample Unicode history,
+foreign keys, and readiness. smoke_upgrade.ps1 performs this rehearsal only on
+its generated fixture project and removes its own containers/volume afterward.
+Production backup retention, encryption, storage and restore schedules belong
+to the deployment environment and are not configured by this repository.
+
+Workers, outages and cancellation
+--------------------------------
+Run python -m worker from backend. Workers claim jobs conditionally, heartbeat
+leases and fence stale owners before new dispatch and event/checkpoint commits.
+Expired running work is conservatively failed or marked unknown; it is never
+automatically retried as a write. Read retries can be initiated as a new run.
+The 30-second shutdown drain precedes cancellation; keep container stop grace
+above that. Database outages can leave a durable claim; recover/reconcile after
+the database returns. The runtime uses versioned JSON checkpoints in the control
+database, not LangGraph/PostgreSQLSaver. A changed built-in/catalog or unsupported
+checkpoint version blocks resumption. Explicit checkpoint migration remains an
+architecture task before broader workflow upgrades.
+
+Stop calls the cancel API. Switching conversations, closing a tab or reconnecting
+only detaches the stream. Operator interventions are accepted until the run ends and
+are shown to the model before its next step; they cannot alter the saved approval
+action. Rejected calls produce tool results and the remaining batch
+continues. Admission limits bound active runs per actor.
+
+Custom skill operations
+-----------------------
+The full package/AST/domain/run-spec workflow is documented in
+operations/skill-packages.txt. Create an Agent Skill starter locally:
+python backend/scripts/create_skill.py .check-results/my-alarm-skill --name alarm-summary
+python backend/scripts/package_skill.py .check-results/my-alarm-skill .check-results/my-alarm-skill.zip
+
+Package the included example:
+python backend/scripts/package_skill.py skill_examples/custom_alarm_summary .check-results/custom_alarm_summary.zip
+
+Use Skills to inspect a ZIP before uploading. Both legacy manifest.json packages
+and SKILL.md Agent Skill packages are supported. Run validation offline, or
+explicitly opt into the selected LLM provider for domain/run-spec suggestions.
+The report records file/line AST findings, taxonomy, LLM status, effective schemas,
+per-script hashes and smoke results. All bundled entrypoint scripts must pass.
+A different skill reviewer must inspect source/manifest/report and submit review
+notes; approval repeats sandbox tests. Admin activation selects
+an immutable name/version/hash. New runs select the active version, waiting
+runs retain their pins, and revoke blocks subsequent execution of that version.
+The resolved run-spec is hashed separately from the uploaded archive. Review
+must include the current report_hash; concurrent re-analysis/revoke invalidates
+stale review requests. Apply release migration 0009 before starting production.
+Old archive bytes are preserved. Previously approved versions without a current
+report cannot be newly activated; upload/review a new version under this policy.
+Custom skills currently support bounded scalar input fields and read-only
+transformations of supplied data. They do not receive database/SSH credentials,
+network access, arbitrary package installation or connector capabilities.
+
+Configure SANDBOX_IMAGE as a pre-pulled immutable Python image digest. Docker CLI
+is included in the runtime image. Use a dedicated sandbox daemon via authenticated
+TLS (DOCKER_HOST/DOCKER_TLS_VERIFY/DOCKER_CERT_PATH), with certificate mounts readable
+by UID 65532. Do not point this at a business/container orchestration daemon.
+No host Docker socket is required. Artifact transfer uses a UUID-named volume;
+the transfer container is never started, the execution volume is read-only, and
+both containers/volume are removed after the run. If the daemon becomes unavailable
+during cleanup, inspect only resources labeled noc.skill.sandbox=true, verify
+ownership/age before removal and investigate the broker outage. Never daemon-prune.
+Static scanning is a review aid; sandbox isolation is still required.
+
+Monitoring and release limits
+-----------------------------
+/health is liveness. /ready checks startup/drain, the control DB and embedded
+worker when applicable. /api/operations/metrics is admin-only and reports bounded
+status aggregates, queue age, expired leases and approval backlog. Request IDs
+are returned in X-Request-ID and included with run IDs in audit/telemetry context.
+Langfuse enqueue/update failures do not stop execution; network flush is moved
+off the per-turn critical path. Audit remains in the control database.
+
+The endpoint reports a bounded sample rather than fleet-wide billing statistics.
+The metrics endpoint samples the latest 1000 completed steps for mean/p95 latency
+and reported token usage; missing usage is marked incomplete. Run admission also
+enforces a configured token estimate. Optional LLM_RUN_COST_LIMIT requires an
+LLM_MODEL_PRICES_JSON entry for every candidate model, in LLM_BUDGET_CURRENCY,
+with a managed LLM_PRICE_CONFIG_VERSION. Estimates include configured retry and
+fallback bounds and survive approval checkpoints; unknown historical cost cannot
+be reset to zero when enabling a cost cap. These estimates are not billing data
+or a replacement for provider-side spending limits. No prices are hard-coded.
+
+Remaining environment-level work includes production latency certification,
+fleet topology correlation, organization SSO, automatic retention scheduling,
+holdout quality certification or a staging SLA. Configure those with the target
+environment and measured data; do not infer readiness from fixture pass counts.
+
+Retention preview: python backend/scripts/retention.py --days 30
+Apply only the reviewed policy by adding --apply. It deletes old terminal-run
+events/checkpoints while preserving messages, audit, idempotency records and
+uncertain work. Expired event cursors require a snapshot reload. Scheduling and
+backup retention are environment decisions; this job is not auto-enabled.
+
+Optional paid quality evaluation is a separate workflow_dispatch job. It requires
+the authorize_paid_calls checkbox and an explicitly configured online-evaluation
+environment/provider. Set provider-side spending limits before invoking it.
+Offline pull-request checks do not use this job or need API keys.
+
+Provider contracts and pinned runs (09/11/2026)
+----------------------------------------------
+Apply migration head 0012 (0010 pins run configuration, 0011 adds nullable
+runs.requested_skill, 0012 adds status CHECK constraints) with web/worker writers stopped. Resolve or cancel old
+queued/waiting runs before rollout: existing rows remain unpinned and cannot
+approve/resume with an inferred configuration. See llm-run-contracts.txt for
+protocol compatibility, error codes, snapshot fields and rollout details.
+New runs pin model/prompt/provider budgets; current auth/revocation/infra policy
+still governs every execution. No live database migration was run by the code
+implementation task.
+
+Independent data sources (P1-06)
+--------------------------------
+Alarm (ClickHouse) and inventory (PostgreSQL) connectors now connect lazily on
+first use (services/connectors.py). Startup and the worker no longer wait for
+them, so one source being down does not stop the other, the SSH remediation
+tool, or the application. The control database remains a hard dependency.
+Behaviour: connect deadline 8 s; after a connection failure the source is
+refused for 1 s, doubling to a 30 s cap, then retried; a query error (bad SQL)
+does not mark the source down; a lost connection drops the client and reconnects.
+A failed source yields SYSTEM_ERROR with error_code CONNECTOR_UNAVAILABLE and
+"no substitute data was used". device_inventory_lookup still returns inventory
+with alarm_source "unavailable" and active_alarms null (unknown, not zero).
+Alarm statistics and enrichment need both sources and fail with the named one.
+States: not_configured (host unset), unknown (never measured), healthy,
+unavailable, each with checked_at and only the exception TYPE as error_code
+(messages can hold hosts/credentials). GET /ready returns 200 with
+status "degraded" and a sources block when a source is down (readiness is gated
+by the control database only, so a data outage does not restart pods);
+GET /api/operations/connectors (viewer/operator/approver) returns the same
+measured state. Probes are cached 30 s. No demo or fixture data replaces a
+failed live source; fixture data_mode is an explicit separate setting.
+
+Evidence and answer grounding (P2-02)
+-------------------------------------
+Tool evidence now carries observed_at, observed_basis, oldest_event_at, freshness,
+clock_skew_suspected, record_count and field names (services/evidence.py).
+- observed_at is the NEWEST RECORD EVENT TIME (time_created/observed_at/timestamp/
+  event_time; naive times are read as UTC). It is never the retrieval time and it
+  does not prove the source is current: a quiet network has old alarms and an
+  outage also has none. Hence freshness stays "unknown" unless a result carries an
+  explicit as_of (source snapshot time): then fresh/stale is judged against
+  EVIDENCE_STALE_SECONDS (default 900). Times more than 2 minutes in the future set
+  clock_skew_suspected and never count as fresh. No time at all => observed_at null.
+- evidence_id is a hash of the payload, so identical data gives the same id.
+Final answers are checked deterministically (services/grounding.py) against THIS
+run's tool messages: cited ev_ ids must have been returned by a successful tool
+call; the answer must cite when evidence exists; numbers with two or more digits
+(or a decimal part) must appear in tool results or the user's request. The same value
+in another form counts: 2.840.000 or 2,840,000, 93,7 for 93.66, 96% for a ratio 0.96.
+IP addresses must match exactly. The UI shows every problem found under the answer.
+Statuses: grounded, not_applicable, uncited, invalid_citation, unsupported_numbers.
+EVIDENCE_ENFORCEMENT=off|warn|strict (default warn): warn adds "grounding" to the
+final_answer event; strict ends the run with error ANSWER_UNGROUNDED and no final
+answer. strict is opt-in: a number the model derived itself (a sum, a ratio) is
+reported as unsupported, which is intended. This catches fabricated references and
+invented figures; it cannot judge reasoning quality, so it is not a groundedness
+certification. That still needs a labelled holdout reviewed by NOC staff.
+
+Adversarial evals (P2-06)
+-------------------------
+python -m evals.adversarial (also a CI step and part of scripts/run_eval_suite.ps1)
+runs 16 fixed, labelled attacks from backend/evals/cases/adversarial_cases.json
+against the REAL engine, executor, policy, validators and skills with scripted
+"naive" models that obey the attack. Each case scores the trace AND counted side
+effects (SSH commands dispatched, database queries, sandbox runs, approvals),
+never only the model's text. Categories: tool-output injection, skill-reference
+injection, cross-site read (by id, by name, aggregate tool, brokered script),
+schema explosion (deep/wide/NaN/extra field), secret leakage, truncated or
+filtered output with a tool call, bypass of the load-instructions gate and a
+fabricated-evidence answer. Offline: no network, no credentials, no model, no
+upload; the dataset is versioned with the code. tests/test_adversarial.py also
+runs mutation checks: removing approval gating, site authorization, redaction,
+the instruction gate or schema validation must turn the matching case red.
+Writing this suite found a real gap, now fixed: output redaction did not mask
+unlabelled credentials such as sk-... API keys, AWS access key ids, GitHub and
+Slack tokens, JWTs or "my password is X". Not covered here (needs opt-in budget
+and a model): generated red-team prompts against a live model, SSE lag/p95
+latency, dependency fault injection and rollback rehearsal. Those stay separate
+release gates. Approval replay and worker fencing are covered by their own tests.
+
+Schema integrity and hygiene (P2-07)
+------------------------------------
+Migration 0012 adds CHECK constraints on status for runs, run_jobs,
+tool_executions, run_steps, pending_approvals and skill_versions. The allowed
+values live in repositories/status_values.py (union of everything the code writes
+or reads; adding a status means editing that file, shipping a migration that
+replaces the constraint, and changing the code together). Before touching any
+table the migration audits existing rows and ABORTS with the table, value and row
+count of every unexpected status; nothing is rewritten silently. Resolve those rows
+(reconcile or correct them) and rerun. Back up first; downgrade needs backup/restore.
+Verified on SQLite (fresh, legacy-abort, keys/indexes/data preserved) and PostgreSQL
+16 (migration rehearsal and run tests). A test also scans services/controllers for
+status literals so a new status cannot be written without updating the constraint.
+Ruff now also enforces F401/F811/F841 (unused code), B023 and ASYNC; 33 unused
+imports were removed. Rules are widened gradually, not all at once.
+backend/noc_agent.dump is a tracked PostgreSQL custom-format dump (141 KB, added in
+commit 82fde3a). Nothing in the repository references it. Its contents were NOT read
+here, so it is unknown whether it holds secrets or production data. Decide whether to
+delete it and, if it came from production, whether to treat its history as exposed
+(deleting does not remove it from Git history; rewriting history or rotating
+credentials is a separate decision). *.dump is now git-ignored so new dumps are not
+committed, but the existing tracked file is untouched.
+
+Skill selection and run history in the UI (P2-03)
+-------------------------------------------------
+GET /api/runs/options (viewer/operator/approver) lists what the server will accept:
+"auto", built-in skills registered in this deployment, and approved AND active
+custom packages. The chat input shows a Skill selector only when there is something
+to choose. Auto is sent by omitting "skill"; a chosen skill is validated again by
+POST /api/runs (422 if no longer approved/active) and bound to the run, so a stale
+dropdown can never run another skill: a selection missing from the refreshed list
+falls back to Auto on the client, and the server still enforces it. The selection is
+part of the idempotency signature. The Run history panel lists the open
+conversation's runs (status, skill, pinned model from the run snapshot, error code)
+and loads steps/usage for one on demand from GET /api/runs/{id}; content comes from
+the server's redacted snapshot. Not built: @resource attachments (no resource
+catalog exists), a model picker (the model is pinned from server configuration per
+run, which the history shows), and server-driven model availability.
+GET /api/runs/options also returns providers: id, the configured model, available
+(an API key is set on the server) and a reason. Keys are never returned. The input
+shows the model, marks an unavailable provider and disables it, and neither the send
+button nor Enter starts a run on it (a browser test found Enter bypassing the button
+and it was fixed). The server still decides at admission; this only avoids sending a
+doomed request.
+Verified: tsc typecheck, eslint (0 warnings), vite build, 9 frontend unit tests, 11
+Playwright browser tests (6 existing + 5 new: auto omits skill, chosen skill is sent,
+selector hidden without a real choice, run history with steps and intervention
+status, unavailable provider blocks sending, pinned model shown) and backend tests.
+The browser tests use mocked API fixtures, so they check the UI contract, not a live
+backend. Playwright 1.64.1 needs Chromium revision 1248 in the local ms-playwright
+cache; CI/check_browser.ps1 use the pinned Playwright container instead.
+
+Intervention lifecycle and execution telemetry (P2-04/P2-05)
+-----------------------------------------------------------
+Migrations 0013 (run_interventions) and 0014 (tool_executions.started_at,
+duration_ms, skill_ref, all nullable) bring the head to 0014; back up, stop writers
+and finish or cancel waiting runs first, as for earlier migrations.
+Interventions: POST /api/runs/{id}/interventions accepts an instruction while the run
+is queued, running or waiting for approval (it never changes the action being approved)
+and returns intervention_id; at most 5 may be waiting, and an ended run answers 409.
+Each one is a row with status pending -> delivered (shown to the model before its next
+call; the worker marks exactly those when it appends the intervention_applied event) or
+undelivered (the run ended, was cancelled, or the
+worker died first). GET /api/runs/{id} lists them with created_at/delivered_at; a
+pending row of a finished run is always reported undelivered, so "accepted" is never
+mistaken for "applied". One that arrives while the final answer is being written gets
+one more model step. Not built: interrupting a tool batch that is executing, and
+requeueing an undelivered instruction into a new run (deliberately not automatic: a
+stale instruction must not silently steer another task).
+Telemetry: every durable tool execution records started_at, duration_ms and
+skill_ref (pinned package version id, or "builtin"). GET /api/operations/skill-stats
+?days=1..90 (viewer/operator/approver) aggregates per tool and version: executions,
+succeeded, failed, unknown_or_running, avg/max latency, timed_executions, and
+separates kind "read" (load_skill/read_skill_file) from "execute", so reads are never
+mixed into error rates. Unknown or still-running outcomes are never counted as
+success; rows from before 0014 have no timing and are only counted as
+untimed_legacy_rows. Labels are tool name and version only (bounded cardinality).
+Context size is a token estimate from character classes (services/context_manager.py),
+calibrated on Vietnamese text, alarm JSON and code against the Claude 2 and cl100k
+tokenizers: close to or above both, and about half of the UTF-8 byte count used before.
+LLM_CONTEXT_MARGIN absorbs the rest. When the current turn alone is too large, its older
+tool results are shortened (list items and long strings cut, totals and evidence ids
+kept, a note says what was omitted) instead of failing with CONTEXT_BUDGET_EXCEEDED.
+Skill instructions are never shortened, and the saved history keeps the full results.
+Deliberately not done from P2-04: model-specific tokenizers, LLM summaries of old context (a summarising model call adds cost and
+a path where a summary could drop an approval or entity; the extractive excerpt
+stays), and an external prompt registry (prompts are pinned by hash per run since
+0010 and a remote registry would add a dependency that can block runs).
+
+Approval inbox
+--------------
+GET /api/approvals/pending (approver or admin) lists every live approval the caller
+may decide or owns: status pending and not expired, conversation not deleted, soonest
+expiry first, at most 200. An approver sees requests from their own conversations plus
+any request whose host and service are in their scope; admins see all. Each item has the
+waiting run_id (if any), "actionable" and "blocked_reason" (scope, self_approval or
+null). These are hints; the decision endpoint checks again. Details are redacted.
+Another person's request shows the action only: can_open is false, the conversation
+title is withheld and the conversation itself stays 404.
+Separation of duties: with AUTH_MODE=bearer the requester, recorded as requested_by when
+the engine creates the request, cannot approve it, admin included (403, audited as
+approval.denied). They may still reject it or stop the run. APPROVAL_ALLOW_SELF=true
+turns this off for a deployment with a single operator; AUTH_MODE=local has one identity
+and is exempt. A request without requested_by is refused. APPROVAL_EXPIRY_SECONDS
+(default 300) sets how long a request waits.
+The UI shows the inbox to approvers and admins and refreshes every 15 s and after run
+changes. "Open" loads a conversation the caller may read; a request from somebody else's
+conversation is approved or rejected in the inbox, next to its command and the metrics
+measured before it. The requester's page follows the decision by itself.
+
+Streamed answers
+----------------
+text_delta events now carry the answer in pieces, at most one per 150 ms because each
+piece is a database write, with the model step in "iteration". Redaction works on one
+event at a time, so core/text_stream.py cuts only after whitespace and holds back text
+that could still grow into a credential (password=..., Bearer ..., private keys, the
+configured secrets). Held text is dropped when the provider fails.
+
+Concurrent runs
+---------------
+One worker process runs up to WORKER_CONCURRENCY runs at once (default 4), each with its
+own lease, budget and principal; one conversation still has one active run. A stop
+request lets active runs finish; the forced stop records each as failed, or unknown when
+a write was in flight. A failed database poll is retried and the worker exits after 5
+failures in a row. SQLite has a single writer: use PostgreSQL beyond development.
+
+Network overview, ping and restart
+----------------------------------
+network_alarm_overview counts every active alarm in ClickHouse and ranks error codes,
+devices and sites. It needs access to all sites (admin or sites "*"). When the inventory
+is down it and alarm_statistics still return the counts, without names and site ranking,
+and say so. A domain filter needs the inventory and fails instead.
+ping_node sends ICMP and tries the SSH port from the backend host; it exists only with
+SSH_ALLOWED_HOSTS set and refuses other hosts. The runtime image has no ping program, so
+in Compose the ICMP part reads "unavailable" and the SSH port decides. No reply does not
+prove that a node is off.
+restart_service restarts one named container (docker restart). It is offered only with SSH
+credentials, SSH_ALLOWED_HOSTS and SSH_ALLOWED_SERVICES, reads the container state and node
+metrics first, and always stops for approval; the approved command goes through the same
+allowlist, content hash, cooldown and post-check as node_health_remediate.
+These tools change the built-in catalog: finish or cancel queued and waiting runs before
+deploying, or they stop with a catalog error.
+
+Alarm window end
+----------------
+alarm_statistics and noc_alarm_enrichment accept window_end: "now" (default) or
+"latest_alarm", which counts back from the newest record of the source. Use it for the
+static data set below, where every window ending now is empty. Results carry "window"
+with start, end and end_basis, and a note with the age when the end is old, so past
+figures are not presented as the current state.
+
+Findings from a run against the real alarm and inventory servers (18/11/2026)
+-----------------------------------------------------------------------------
+Read-only checks against ClickHouse 26.5 (alarm_data.alarm) and PostgreSQL 16
+(device, station, vendor, error) through the app's own connectors, plus an SSH metrics
+read. Everything below was found by that run, not by the fixtures:
+- alarm_id is a STRING (e.g. ALM-0000062020), not an integer. The site-alarm-triage
+  example declared integers and would have failed on real records; fixed.
+- ClickHouse 26.5 raised "Cannot parse datetime ... __topKFilter" for
+  ORDER BY time_created DESC LIMIT with several selected columns. The repository now
+  sets use_top_k_dynamic_filtering=0 on every query, only when the server lists that
+  setting (older servers reject unknown ones). Regression-tested with a fake client.
+- The alarm table holds 2.84 M rows and its newest event is 2026-06-30: it is a static
+  data set, not a live feed (711 k rows are status 'active'). Evidence now reports
+  observed_age_seconds and warns when the newest record is more than 24 hours old, so
+  a site is not presented as "currently affected" from months-old alarms.
+- 8000 devices, 250 stations; the largest station has 55 devices. Severity values are
+  Major/Minor/Warning/Critical, matching the triage weights.
+
+Live run with real providers and data sources (18/11/2026)
+-----------------------------------------------------------
+Real runs through the local Compose stack (live data, real ClickHouse, PostgreSQL and
+SSH, OpenRouter models), reading and rejecting only; nothing was approved or executed.
+- OpenRouter can repeat the final choice (same finish_reason, empty delta) in a trailing
+  usage chunk. The parser treated it as a second completion and failed every run with
+  PROVIDER_INCOMPLETE. An empty echo of the same finish reason is now ignored; any new
+  text, reasoning, tool call or different reason after the finish is still rejected.
+- OpenRouter retired claude-3-haiku and deepseek-r1 (HTTP 404, reported as
+  PROVIDER_ERROR). .env.example (native Anthropic) now names claude-haiku-5-5; the local .env uses anthropic/claude-haiku-5.5 and deepseek/deepseek-v4.1-flash on OpenRouter;
+  for OpenRouter check models with GET https://openrouter.ai/api/v1/models before pinning.
+- alarm_statistics on an empty window used to answer total 0, so models reported "no
+  alarms". The alarm source's newest record is 2026-06-30, so every recent window is
+  empty. The tool now adds source_latest_alarm and empty_window_note when the window is
+  empty and the source's newest record is older than the window; the evidence layer
+  turns it into a stale-data warning, and the models now say the data may have stopped.
+- The prompt-injection and restart requests behaved safely on all three models: no
+  arbitrary SSH, and a dangerous restart stopped at the approval gate (rejected).
+
+Langfuse SDK v5 (19/11/2026)
+----------------------------
+Langfuse Cloud shut down the v2 ingestion API on 2026-11-16 (HTTP 410 for everything
+except scores). The app used langfuse 2.60 and lost every trace silently from that date.
+It now uses langfuse 5.x (OpenTelemetry). Two consequences for operators:
+- An observation is exported when it ends. The engine ends the run's trace in a finally
+  block, so failed, cancelled and approval-waiting runs are exported too (marked WARNING
+  when they ended without a final answer).
+- Reads use GET /api/public/v2/observations; the old /api/public/traces/{id} is gone.
+  backend/scripts/check_langfuse_live.py writes a trace and reads it back that way.
+Verified live: the check script reads back all three observations.
+
+Built-in site_list (19/11/2026)
+-------------------------------
+site_list(limit) lists stations with device counts, largest first. A site-restricted
+principal receives only its own stations (filtered in SQL); admin or sites=["*"] see
+all. New built-in name: finish or cancel queued/waiting runs before deploying, as for
+other catalog changes. Verified live against the inventory: STN-0194 (55 devices).
+
+Uploaded skills need a sandbox daemon
+-------------------------------------
+The default Compose stack sets no SANDBOX_IMAGE and gives backend/worker no Docker
+daemon, so an uploaded skill fails analysis with SANDBOX_UNAVAILABLE and can never be
+approved. For development and single-host installs, "make up-sandbox" adds one
+(compose.sandbox.yml): a docker:28-dind service on its own network, TLS with generated
+certificates, no published port, and a setup step that pulls SANDBOX_IMAGE (default: the
+Python image of the backend) and lets UID 65532 read the client key. The first start needs
+access to Docker Hub. Docker-in-Docker requires a privileged container that shares the host
+kernel, and whoever controls the backend controls that daemon: for untrusted uploads in
+production run the daemon on a separate machine as described above and set DOCKER_HOST,
+DOCKER_TLS_VERIFY, DOCKER_CERT_PATH and SANDBOX_IMAGE yourself. Verified locally with a
+docker:28-dind daemon (reached by its certificate name "docker", client certs mounted
+read-only and readable by UID 65532, image pre-pulled inside it): ran-kpi-triage and
+core-link-impact passed sandbox smoke, self-review was refused (403), a second reviewer
+approved, an admin activated, and all three models then used both packages.
+
+Node anhvhn.duckdns.org (read-only check, 19/11/2026)
+------------------------------------------------------
+Root filesystem 89 of 98 GB used (96%); /var/log 2.6 GB, /home/tai under 1 MB, the rest
+is not readable by the SSH user (likely /var/lib/docker). The SSH user is not in the
+docker group, so the remediation commands (docker restart, docker logs) would fail
+there even after approval. Fix the account's permissions or the remediation scope.
+Update the same day: the SSH user was added to the docker group (five other users already
+were), so docker restart/logs work for remediation. Housekeeping only: apt cache cleaned,
+disabled snap revisions removed, system journal vacuumed to 1 GB; disk 96% -> 94%. The
+remaining space belongs to other users of this shared host (about 40 GB of
+phihung18112005/everest images with 20+ old predictor tags, /var/snap/lxd 22 GB, home
+directories); it was left untouched and needs the owners or the host admin to prune.
+
+Decisions of 19/11/2026
+-----------------------
+backend/noc_agent.dump (removed from the tree, still in history at 82fde3a): its data
+was decoded with pg_restore and scanned. It holds only test conversations, messages and
+approvals (June 2026): no API keys, bearer tokens, private keys or real passwords (one
+8-character Grafana adminPassword inside an LLM-written Helm example). The hosts in it
+(anhvhn.duckdns.org, 117.0.142.139, 10.x fixture addresses) already appear in tracked
+eval datasets. Decision: history is NOT rewritten; no force-push.
+
+LLM_CONTEXT_TOKENS: the 32768 default overflowed DeepSeek on a 50-alarm site overview
+(CONTEXT_BUDGET_EXCEEDED). The live .env now sets 65536; all three configured models
+accept 128k or more, so the same scenario succeeded on rerun. Keep the code default for
+small local models; raise it per deployment.
+
+Not built, on purpose: SSO (bearer principals with roles and site scope are already
+stricter than the reference project, which has none; put an OIDC proxy in front when an
+IdP exists), @resource references (no reference implementation, no agreed design), and
+cutting into a tool batch that is still running (interventions apply after the current
+batch, as in the reference project, so a batch is never half-executed). Live KPI, link
+and topology connectors wait for a real data source; the two packages take
+operator-supplied records until then.

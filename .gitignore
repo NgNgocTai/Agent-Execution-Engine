@@ -8,6 +8,8 @@ implementation_v1/
 !skills/
 !skills/**/*.md
 !skills/*.md
+!skill_examples/
+!skill_examples/**/*.md
 img/
 # Environments
 .env
@@ -16,6 +18,9 @@ img/
 
 # Database
 *.db
+# Database dumps can hold production data; never track new ones.
+*.dump
+*.sql.gz
 
 # Generated dry-run eval reports
 backend/evals/results/ragas_quality_dry/
@@ -32,6 +37,11 @@ env/
 node_modules/
 dist/
 dist-ssr/
+*.tsbuildinfo
+.check-results/
+.ruff_cache/
+playwright-report/
+test-results/
 *.local
 
 # IDEs and Editors

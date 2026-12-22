@@ -9,13 +9,13 @@ pydantic>=2.7.0,<3.0.0
 pydantic-settings>=2.3.0,<3.0.0
 
 # Observability
-langfuse>=2.30.0,<3.0.0
+langfuse>=5.2.0,<6.0.0
 
 # SSH
 paramiko>=3.4.0,<4.0.0
 
 # Database (ORM + Migrations)
-sqlalchemy>=2.0.0,<3.0.0
+sqlalchemy[asyncio]>=2.0.0,<3.0.0
 alembic>=1.13.0,<2.0.0
 aiosqlite>=0.20.0,<1.0.0
 
@@ -25,3 +25,4 @@ asyncpg>=0.29.0,<1.0.0
 
 # Utilities
 python-dotenv>=1.0.0,<2.0.0
+PyYAML>=6.0.3,<7.0.0

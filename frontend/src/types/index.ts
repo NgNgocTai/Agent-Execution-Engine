@@ -29,11 +29,19 @@ export interface ToolCallCard {
   approval?: ApprovalRequest | null;
 }
 
+/** What the signed-in user may do with a waiting approval. The server decides again. */
+export interface ApprovalAccess {
+  subject: string;
+  canDecide: boolean;
+  selfApprovalAllowed: boolean;
+}
+
 export interface ApprovalRequest {
   host?: string;
   service?: string;
   action?: string;
   command?: string;
+  requested_by?: string;
   reason?: string;
   expires_at?: string;
   metrics?: Record<string, unknown>;
@@ -58,5 +66,7 @@ export interface ChatMessage {
   toolCallCards: ToolCallCard[];
   textContent: string;
   isStreaming: boolean;
+  /** The server's answer check; read it with groundingWarnings. */
+  grounding?: unknown;
   timestamp: string;
 }

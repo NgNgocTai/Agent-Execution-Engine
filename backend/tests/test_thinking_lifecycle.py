@@ -50,9 +50,10 @@ class ThinkingParserTest(unittest.TestCase):
             ],
         )
 
-    def test_malformed_tool_arguments_fall_back_to_empty_dict(self):
-        self.assertEqual(parse_tool_arguments("{bad json", "broken_tool"), {})
-        self.assertEqual(parse_tool_arguments("[1, 2]", "array_tool"), {})
+    def test_malformed_tool_arguments_are_rejected_before_dispatch(self):
+        for raw in ("{bad json", "[1, 2]", ""):
+            with self.assertRaises(ValueError):
+                parse_tool_arguments(raw, "broken_tool")
         self.assertEqual(parse_tool_arguments('{"ok": true}', "good_tool"), {"ok": True})
 
     def test_provider_rate_limit_error_is_human_readable(self):
@@ -70,7 +71,7 @@ class ThinkingParserTest(unittest.TestCase):
 
 
 class ThinkingLifecycleTest(unittest.IsolatedAsyncioTestCase):
-    async def test_agent_final_message_keeps_thinking_content(self):
+    async def test_agent_publishes_progress_without_persisting_private_reasoning(self):
         engine = AgentEngine(
             tool_executor=FakeToolExecutor(),
             skill_registry=FakeSkillRegistry(),
@@ -93,7 +94,8 @@ class ThinkingLifecycleTest(unittest.IsolatedAsyncioTestCase):
         assistant_msg = final_event.data["updated_messages"][-1]
 
         self.assertEqual(assistant_msg.content, "done")
-        self.assertEqual(assistant_msg.thinking_content, "checking ")
+        self.assertIsNone(assistant_msg.thinking_content)
+        self.assertNotIn("checking ", "".join(event.to_sse() for event in events))
 
 
 if __name__ == "__main__":
