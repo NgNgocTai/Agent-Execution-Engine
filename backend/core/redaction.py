@@ -31,7 +31,19 @@ TOKEN_FORMATS = re.compile(
 SPOKEN_PASSWORD = re.compile(r"(?i)\b(password|passwd|passphrase)(\s+(?:is|was)\s+)(\S+)")
 URL_PASSWORD = re.compile(r"(://[^:/\s]+:)[^@\s]+(@)")
 QUOTED_ASSIGNMENT = re.compile(
-    r"""(?i)(\b(?:password|passwd|secret|[\w-]*token|api[_-]?key|private[_-]?key|authorization)\b["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2).)*?\2"""
+    r"""(?i)(\b(?:password|passwd|secret|[\w-]*token|api[_-]?key|private[_-]?key|authorization)\b["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\n])*?\2"""
+)
+
+
+SECRET_SETTINGS = (
+    "openai_api_key",
+    "anthropic_api_key",
+    "deepseek_api_key",
+    "ssh_password",
+    "clickhouse_password",
+    "postgres_password",
+    "langfuse_secret_key",
+    "database_url",
 )
 
 
@@ -47,16 +59,7 @@ def redact(value):
         return [redact(item) for item in value]
     if not isinstance(value, str):
         return value
-    for name in (
-        "openai_api_key",
-        "anthropic_api_key",
-        "deepseek_api_key",
-        "ssh_password",
-        "clickhouse_password",
-        "postgres_password",
-        "langfuse_secret_key",
-        "database_url",
-    ):
+    for name in SECRET_SETTINGS:
         secret = getattr(settings, name, "")
         if secret and len(secret) >= 6:
             value = value.replace(secret, MASK)
