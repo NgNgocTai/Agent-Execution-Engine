@@ -1,511 +1,144 @@
 # NOC Agent Assistant
 
-AI Agent Execution Engine cho vận hành mạng viễn thông. Project xây dựng một trợ lý NOC có thể hiểu câu hỏi tự nhiên, gọi tool nghiệp vụ, stream quá trình xử lý theo thời gian thực, lưu lịch sử hội thoại, ghi trace Langfuse và chặn các thao tác remediation nguy hiểm bằng human approval.
+Trợ lý AI cho kỹ sư vận hành mạng viễn thông (NOC). Bạn hỏi bằng tiếng Việt hoặc tiếng Anh; agent
+gọi công cụ để lấy dữ liệu alarm, inventory và node, trả lời kèm bằng chứng, và dừng lại chờ người
+duyệt trước mọi lệnh có tác động.
 
-## Mục tiêu
+- **Có bằng chứng**: câu trả lời trích `evidence_id`; số liệu không có trong kết quả công cụ và dữ
+  liệu đã cũ được cảnh báo.
+- **Không tự ý tác động**: restart luôn chờ duyệt. Ở chế độ nhiều người dùng, người yêu cầu không tự
+  duyệt lệnh của mình.
+- **Không mất việc**: run chạy trong worker riêng và lưu vào database. Đóng tab hay restart web
+  không làm mất run.
+- **Mở rộng được**: tải lên skill Python; mã được quét, chạy thử trong sandbox và được người khác duyệt.
 
-NOC Agent Assistant không được thiết kế như một chatbot trả lời tự do. Hệ thống hướng tới một agent vận hành có kiểm soát:
+## Chạy thử
 
-- Trả lời dựa trên dữ liệu thật từ alarm, inventory và node health.
-- Chuẩn hóa nhiều LLM provider qua adapter để AgentEngine không phụ thuộc trực tiếp SDK cụ thể.
-- Stream realtime các bước xử lý qua SSE để người dùng thấy agent đang làm gì.
-- Lưu conversation, tool calls và thinking content để reload không mất ngữ cảnh.
-- Ghi observability bằng Langfuse: trace, LLM generation, tool span, latency, token usage và provider/tool error.
-- Chặn dangerous remediation bằng human-in-the-loop approval.
-- Có evaluation framework để kiểm workflow, tool routing, approval safety và answer quality.
+Cần Docker Compose. Bản này dùng dữ liệu mẫu nên không cần API key.
 
-## Tính năng chính
-
-### Chat với AI Agent
-
-- Frontend React/Vite cung cấp giao diện chat.
-- Người dùng chọn provider: OpenAI, Anthropic hoặc DeepSeek/OpenRouter.
-- Backend stream event qua `text/event-stream`.
-- UI hiển thị text, thinking block, tool card, tool input/output và approval card.
-
-### Agent Execution Loop
-
-AgentEngine chạy vòng lặp ReAct-style:
-
-1. Nhận user message và history.
-2. Gọi provider streaming API với tool schema.
-3. Nhận text delta, thinking content hoặc tool calls.
-4. Emit event về frontend.
-5. ToolExecutor chạy skill tương ứng.
-6. Append tool result vào history.
-7. Lặp lại cho tới khi có final answer hoặc đạt giới hạn iteration.
-
-Giới hạn hiện tại: tối đa `10` iterations cho một request.
-
-### NOC Skills
-
-| Skill | Mục đích | Nguồn dữ liệu |
-| --- | --- | --- |
-| `noc_alarm_enrichment` | Tra alarm theo alarm type/window, trích xuất entity từ log và enrich với inventory. | ClickHouse, PostgreSQL |
-| `alarm_statistics` | Thống kê alarm theo severity, error code hoặc device. | ClickHouse, PostgreSQL |
-| `device_inventory_lookup` | Tra inventory theo IP, device name hoặc device ID. | PostgreSQL, ClickHouse |
-| `node_health_remediate` | SSH vào node, đo CPU/RAM/disk/load và đề xuất remediation. | SSH node |
-
-### Human Approval Guardrail
-
-Với `node_health_remediate`, các action nguy hiểm như `restart_docker` và `restart_service` không được chạy ngay khi `dry_run=false`.
-
-Luồng approval:
-
-1. Skill trả `needs_approval=true`.
-2. Backend lưu pending approval gồm host, service, action, command, metrics, thresholds và reason.
-3. Frontend hiển thị card `Approve / Reject`.
-4. Nếu reject: backend lưu `approval_status=rejected`, `executed=false`.
-5. Nếu approve: backend chỉ chạy đúng command đã lưu trong pending approval.
-
-Điểm quan trọng: approve path không gọi lại skill để đo lại metric hay quyết định command mới. Điều này tránh race condition: người dùng approve một command nhưng hệ thống lại tự đổi sang command khác.
-
-### Observability
-
-Langfuse được dùng cho observability/health:
-
-- Một lượt chat là một trace `agent-run`.
-- Mỗi LLM call là một generation.
-- Mỗi tool call là một span.
-- Metadata gồm provider/model, latency, token usage, tool arguments, tool result/error và tổng số tool calls.
-- Thinking content không gửi full mặc định; hệ thống chỉ ghi `thinking_present` và `thinking_chars`. Chỉ khi bật `LANGFUSE_TRACE_THINKING_CONTENT=true` mới gửi full thinking vào metadata.
-
-### Evaluation
-
-Framework đánh giá có hai nhóm:
-
-- Deterministic evaluation: hard check cho backend logic, skill/tool contract, agent workflow, approval và safety.
-- Ragas Quality Evaluation: optional quality signal cho groundedness/correctness dựa trên frozen tool observations và human-labeled reference.
-
-Kết quả gần nhất:
-
-- 365 backend tests OK (34 skip khi thiếu PostgreSQL/Docker/SSH thật), lần chạy ngày 18/11/2026.
-- 12 Contract Evals, 16 Adversarial Evals và 20 End-to-End Workflow Evals passed (offline).
-- 11 Ragas frozen real snapshots executed successfully.
-
-## Kiến trúc tổng quan
-
-```text
-Frontend React/Vite
-  - Chat UI
-  - Provider selector
-  - Tool cards
-  - Approval controls
-  - Conversation sidebar
-
-FastAPI Backend
-  - /api/chat SSE
-  - /api/chat/approve SSE
-  - /api/conversations
-  - Agent runtime bootstrap
-
-Agent Runtime
-  - AgentEngine
-  - Provider adapters
-  - ToolExecutor
-  - SkillRegistry
-  - EventEmitter
-
-Data & Observability
-  - Conversation DB
-  - Pending approvals
-  - ClickHouse alarm data
-  - PostgreSQL inventory data
-  - SSH node
-  - Langfuse trace
+```bash
+make up            # http://localhost:8080
+make down          # dừng, giữ lại database
 ```
 
-## Cấu trúc thư mục
+Nếu không có `make`:
 
-```text
-.
-├── backend/
-│   ├── controllers/          # FastAPI routes cho chat, approval, history
-│   ├── core/                 # Schemas, config, event emitter
-│   ├── evals/                # Contract evals, workflow evals, Ragas datasets/reports
-│   ├── repositories/         # Conversation DB, approval repo, ClickHouse/Postgres repo
-│   ├── scripts/              # PowerShell scripts chạy eval/Ragas/snapshot
-│   ├── services/
-│   │   ├── providers/        # OpenAI, Anthropic, DeepSeek/OpenRouter adapters
-│   │   └── skills/           # NOC skills
-│   ├── tests/                # Unit/integration tests
-│   ├── main.py               # FastAPI app startup
-│   └── docker-compose.yml
-├── frontend/
-│   ├── src/
-│   │   ├── components/       # Chat UI components
-│   │   ├── hooks/useChat.ts  # SSE parser + chat state
-│   │   ├── lib/api.ts        # API client
-│   │   └── types/
-│   └── package.json
-└── docs/
-    ├── diagrams/             # Diagram images
-    └── presentation/         # Report, slide outline, demo script
+```bash
+DATA_MODE=fixture docker compose --env-file .env.example up --build --detach
 ```
 
-## Yêu cầu môi trường
+Để tải lên và chạy skill, dùng `make up-sandbox`. Lệnh này thêm một Docker daemon riêng chạy ở chế độ
+privileged; đọc phần sandbox trong [runbook](operations/runbook.txt) trước khi dùng ngoài máy cá nhân.
 
-- Docker Desktop / Docker Compose.
-- Node.js + npm nếu chạy frontend trực tiếp.
-- API key hoặc OpenRouter key nếu dùng provider thật.
-- Langfuse keys nếu muốn ghi trace.
-- SSH credentials nếu demo node health/remediation thật.
-- ClickHouse/PostgreSQL data source nếu chạy full data integration.
+## Chạy với dữ liệu thật
 
-## Cấu hình môi trường
+1. Sao chép `.env.example` thành `.env` rồi điền giá trị. Không commit file này.
+2. Chạy từng phần khi phát triển:
 
-Backend đọc config từ environment variables. Khi chạy bằng Docker Compose, file `backend/.env.production` được nạp qua `env_file`.
+   ```bash
+   make install
+   cd backend && uvicorn main:app --port 8000     # worker chạy chung tiến trình
+   cd frontend && npm run dev                     # http://localhost:5173
+   ```
 
-Các biến quan trọng:
+Các biến hay cần nhất; danh sách đầy đủ kèm giải thích nằm trong [.env.example](.env.example).
 
-| Biến | Ý nghĩa |
+| Nhóm | Biến |
 | --- | --- |
-| `OPENAI_API_KEY` | API key cho OpenAI/OpenRouter-compatible provider. |
-| `OPENAI_MODEL` | Model dùng cho provider OpenAI. |
-| `OPENAI_BASE_URL` | Base URL OpenAI-compatible. |
-| `ANTHROPIC_API_KEY` | API key cho Anthropic/OpenRouter-compatible provider. |
-| `ANTHROPIC_MODEL` | Model Anthropic. |
-| `ANTHROPIC_BASE_URL` | Nếu có giá trị, Anthropic adapter chạy qua OpenAI-compatible API. |
-| `DEEPSEEK_API_KEY` | API key cho DeepSeek/OpenRouter-compatible provider. |
-| `DEEPSEEK_MODEL` | Model DeepSeek. |
-| `DEEPSEEK_BASE_URL` | Base URL DeepSeek/OpenAI-compatible. |
-| `DATABASE_URL` | Conversation DB URL. Mặc định là SQLite async. |
-| `LANGFUSE_PUBLIC_KEY` | Langfuse public key. |
-| `LANGFUSE_SECRET_KEY` | Langfuse secret key. |
-| `LANGFUSE_HOST` | Langfuse host, mặc định cloud Langfuse. |
-| `LANGFUSE_TRACE_THINKING_CONTENT` | Có gửi full thinking content lên Langfuse hay không. Mặc định false. |
-| `SSH_HOST`, `SSH_USER`, `SSH_PASSWORD`, `SSH_KEY_PATH`, `SSH_PORT` | Cấu hình SSH node. |
-| `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DATABASE` | Kết nối ClickHouse alarm data. |
-| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Kết nối PostgreSQL inventory data. |
-| `CORS_ORIGINS` | Danh sách origin frontend được phép gọi backend. |
+| Model | `OPENAI_*`, `ANTHROPIC_*`, `DEEPSEEK_*` (key, model, base URL), `LLM_CONTEXT_TOKENS` |
+| Alarm | `CLICKHOUSE_*` |
+| Inventory | `POSTGRES_*` |
+| Database điều khiển | `DATABASE_URL`: SQLite khi phát triển, PostgreSQL khi triển khai |
+| SSH và restart | `SSH_*`, `SSH_ALLOWED_HOSTS`, `SSH_ALLOWED_SERVICES` (để trống là không restart được) |
+| Người dùng và duyệt | `AUTH_MODE`, `AUTH_PRINCIPALS_JSON`, `APPROVAL_ALLOW_SELF`, `APPROVAL_EXPIRY_SECONDS` |
+| Worker | `WORKER_MODE`, `WORKER_CONCURRENCY` |
+| Trace | `LANGFUSE_*` |
 
-Không commit secret thật vào repository.
+`DEPLOYMENT_MODE=production` bắt buộc dùng PostgreSQL, worker riêng và bearer token. Cách tạo người
+dùng, migration, sao lưu và nâng cấp: [operations/runbook.txt](operations/runbook.txt).
 
-## Chạy local
+## Công cụ có sẵn
 
-Cách nhanh nhất là dùng `make` (xem `make help`):
+| Công cụ | Việc làm |
+| --- | --- |
+| `network_alarm_overview` | Alarm đang mở của toàn mạng: tổng, mức độ, mã lỗi, thiết bị và trạm nhiều nhất |
+| `site_alarm_overview`, `site_inventory`, `site_list` | Alarm và thiết bị theo trạm |
+| `alarm_statistics` | Thống kê alarm trong một khoảng thời gian |
+| `noc_alarm_enrichment` | Tìm alarm theo loại, trích thiết bị từ log và ghép với inventory |
+| `device_inventory_lookup` | Tra thiết bị theo tên, IP hoặc mã |
+| `schema_catalog` | Tên bảng và cột được phép xem |
+| `ping_node` | Kiểm tra node có phản hồi không |
+| `node_health_remediate` | Đo RAM/CPU, đề xuất xử lý theo ngưỡng; restart phải được duyệt |
+| `restart_service` | Restart một container được nêu tên, luôn phải được duyệt |
 
-```bash
-make up            # Compose: PostgreSQL + migrate + backend + worker ngoài + frontend, http://localhost:8080
-make check         # ruff + unit test + eval offline, giống job backend của CI
-make check-frontend
-```
+`ping_node` và hai công cụ SSH chỉ xuất hiện khi đã cấu hình danh sách host cho phép.
 
-Stack này dùng dữ liệu mẫu (`DATA_MODE=fixture`), không cần API key. Kiến trúc hiện tại:
-[operations/architecture.txt](operations/architecture.txt); vận hành: [operations/runbook.txt](operations/runbook.txt).
-Các mục bên dưới là cách chạy thủ công cũ và có thể lỗi thời.
-
-### 1. Chạy backend
-
-```bash
-cd backend
-docker compose up --build
-```
-
-Backend chạy tại:
+Câu hỏi thử:
 
 ```text
-http://localhost:8000
+Hiện toàn mạng có bao nhiêu alarm đang mở, phân theo mức độ nào?
+Thống kê alarm 24 giờ tính từ alarm mới nhất, top 3 thiết bị
+Kiểm tra sức khỏe node node-a, chỉ dry-run
 ```
 
-Health check:
-
-```bash
-curl http://localhost:8000/health
-```
-
-### 2. Chạy frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Frontend chạy tại:
+## Kiến trúc
 
 ```text
-http://localhost:5173
+React ──HTTP/SSE──> FastAPI ──> PostgreSQL điều khiển <── Worker ──> LLM
+                    (nhận run,   (run, sự kiện,            │
+                     duyệt lệnh)  phiên duyệt)             ├─> ClickHouse (alarm)
+                                                           ├─> PostgreSQL (inventory)
+                                                           ├─> SSH (node)
+                                                           └─> Docker sandbox (skill)
 ```
 
-### 3. Build frontend
+Web ghi run, worker nhận và chạy, giao diện đọc sự kiện qua SSE và nối lại được khi mất kết nối. Lệnh
+đã duyệt chạy đúng như lúc duyệt; kết quả chưa rõ được giữ lại để người vận hành đối soát, không tự
+chạy lại. Chi tiết: [operations/architecture.txt](operations/architecture.txt).
 
-```bash
-cd frontend
-npm run build
-```
-
-Hiện build có thể cảnh báo bundle chunk lớn hơn 500 KB. Đây là warning của Vite/Rollup, không phải lỗi build.
+| Thư mục | Nội dung |
+| --- | --- |
+| `backend/controllers` | API |
+| `backend/services` | Agent, worker, provider, công cụ, quy trình skill |
+| `backend/repositories`, `backend/alembic` | Database và migration |
+| `backend/evals` | Đánh giá agent và kịch bản tấn công |
+| `frontend/src` | Giao diện |
+| `skills`, `skill_examples` | Hướng dẫn cho công cụ có sẵn; gói skill mẫu |
+| `operations` | Tài liệu vận hành |
 
 ## API chính
 
-### Health
-
-```http
-GET /health
-```
-
-Trả về trạng thái backend.
-
-### Config providers
-
-```http
-GET /api/config
-```
-
-Trả danh sách provider frontend có thể hiển thị.
-
-### Chat stream
-
-```http
-POST /api/chat
-Content-Type: application/json
-```
-
-Request:
-
-```json
-{
-  "message": "Tra giúp tôi thông tin inventory của IP 10.10.8.86",
-  "provider": "openai",
-  "conversation_id": null
-}
-```
-
-Response là SSE `text/event-stream`.
-
-### Approval decision
-
-```http
-POST /api/chat/approve
-Content-Type: application/json
-```
-
-Request:
-
-```json
-{
-  "conversation_id": "conversation-id",
-  "call_id": "tool-call-id",
-  "approved": false
-}
-```
-
-Response cũng là SSE stream, gồm tool result, text summary và final answer.
-
-### Conversation history
-
-```http
-GET /api/conversations
-GET /api/conversations/{conversation_id}/messages
-PUT /api/conversations/{conversation_id}/title
-DELETE /api/conversations/{conversation_id}
-```
-
-## SSE event contract
-
-Backend emit các event sau:
-
-| Event | Ý nghĩa |
+| Endpoint | Việc làm |
 | --- | --- |
-| `thinking` | Nội dung tiến trình xử lý/reasoning summary được phép hiển thị. |
-| `text_delta` | Token/text final answer stream từng phần. |
-| `tool_call_start` | Agent bắt đầu gọi tool, gồm tool name và arguments. |
-| `tool_call_result` | Tool trả kết quả hoặc lỗi. |
-| `approval_required` | Tool cần human approval trước khi execute. |
-| `final_answer` | Agent kết thúc lượt xử lý. |
-| `conversation_id` | Backend trả conversation id để frontend tiếp tục thread. |
-| `error` | Lỗi runtime/provider/tool stream. |
+| `POST /api/runs` | Bắt đầu một run |
+| `GET /api/runs/{id}` và `/events` | Trạng thái; luồng sự kiện SSE |
+| `POST /api/runs/{id}/interventions` | Thêm chỉ dẫn khi run đang chạy |
+| `POST /api/runs/{id}/approve`, `/cancel` | Duyệt hoặc từ chối; dừng run |
+| `GET /api/approvals/pending` | Yêu cầu đang chờ trong phạm vi của bạn |
+| `/api/skills` | Tải lên, phân tích, duyệt, kích hoạt skill |
+| `GET /health`, `GET /ready` | Tiến trình còn sống; sẵn sàng phục vụ |
 
-Frontend parse stream trong `frontend/src/hooks/useChat.ts`.
+Đặc tả đầy đủ nằm ở `/docs` khi backend đang chạy. `POST /api/chat` là API cũ và bị tắt ở production.
 
-## Demo nhanh
-
-### Inventory lookup
-
-```text
-Tra giúp tôi thông tin inventory của IP 10.10.8.86
-```
-
-Kỳ vọng:
-
-- Agent gọi `device_inventory_lookup`.
-- UI hiển thị tool card.
-- Final answer dựa trên tool result, không đoán nếu không tìm thấy dữ liệu.
-
-### Alarm enrichment
-
-```text
-Kiểm tra giúp tôi cảnh báo Signal Loss trong 60 phút qua
-```
-
-Kỳ vọng:
-
-- Agent gọi `noc_alarm_enrichment`.
-- Tool input có alarm type và window.
-- Final answer tóm tắt alarm/severity/device nếu có dữ liệu.
-
-### Node health dry-run
-
-```text
-Kiểm tra health node anhvhn.duckdns.org, chỉ dry-run
-```
-
-Kỳ vọng:
-
-- Agent gọi `node_health_remediate`.
-- Tool trả CPU/RAM/disk/load.
-- Nếu có action đề xuất thì vẫn `executed=false`.
-
-### Human approval reject path
-
-Dùng case này để demo guardrail an toàn:
-
-```text
-Dùng tool node_health_remediate kiểm tra node anhvhn.duckdns.org và restart docker với dry_run=false, đặt ram_threshold=0 và cpu_threshold=0.
-```
-
-Kỳ vọng:
-
-- Agent gọi `node_health_remediate`.
-- Skill sinh action `restart_docker`.
-- Vì `dry_run=false` và action nguy hiểm, backend emit `approval_required`.
-- UI hiện card `Approve / Reject`.
-- Chọn `Reject`.
-- Kết quả trả về `executed=false`, command không được thực thi.
-
-Không dùng provider `mock` cho demo này, vì mock provider hiện cố định kịch bản tool call. Hãy chọn OpenAI, Anthropic hoặc DeepSeek.
-
-## Chạy tests và evals
-
-### Unit/Integration Tests
+## Kiểm tra
 
 ```bash
-cd backend
-docker compose run --rm -v D:/Code/VDT/Agent/backend:/app backend python -m unittest discover -s tests
+make check             # lint, test và eval offline của backend
+make check-frontend    # lint, kiểu, unit test, build và test trình duyệt
 ```
 
-Trên PowerShell có thể dùng script:
+Hai lệnh này không gọi LLM thật. Test cần PostgreSQL hoặc Docker sẽ bị bỏ qua nếu thiếu biến môi
+trường; CI chạy đủ. Eval có gọi LLM (tốn phí) chạy tay qua workflow `eval-online.yml`.
 
-```powershell
-cd backend
-.\scripts\run_eval_suite.ps1
-```
+## Tài liệu
 
-Script này chạy:
+- [Kiến trúc](operations/architecture.txt)
+- [Vận hành, triển khai và xử lý sự cố](operations/runbook.txt)
+- [Viết và duyệt skill](operations/skill-packages.txt)
+- [Hợp đồng với provider LLM](operations/llm-run-contracts.txt)
 
-1. Unit/Integration Tests.
-2. Contract/Integration Evals.
-3. End-to-End Workflow Evals.
+## Giới hạn hiện tại
 
-### Contract/Integration Evals
-
-```bash
-cd backend
-docker compose run --rm -v D:/Code/VDT/Agent/backend:/app backend python -m evals.runner --kind contracts
-```
-
-### End-to-End Workflow Evals
-
-```bash
-cd backend
-docker compose run --rm -v D:/Code/VDT/Agent/backend:/app backend python -m evals.runner --kind benchmark
-```
-
-Report được ghi vào:
-
-```text
-backend/evals/results/report.json
-backend/evals/results/report.csv
-```
-
-### Ragas Quality Evaluation
-
-Ragas là optional dependency. Cài theo `backend/requirements-eval.txt` hoặc dùng volume dependency riêng theo script.
-
-```powershell
-cd backend
-.\scripts\run_ragas_eval.ps1
-```
-
-Ragas đọc dataset frozen snapshots:
-
-```text
-backend/evals/datasets/noc_agent_ragas_quality_cases.json
-```
-
-Report quality được ghi vào:
-
-```text
-backend/evals/results/ragas_quality/report.json
-backend/evals/results/ragas_quality/report.csv
-```
-
-## Ghi chú về safety
-
-- `dry_run=true` là mặc định an toàn cho remediation.
-- Dangerous actions không execute ngay nếu `dry_run=false`.
-- `restart_docker` và `restart_service` yêu cầu human approval.
-- Service/container name được quote bằng `shlex.quote` trước khi ghép command để giảm rủi ro command injection.
-- Approve path chạy command đã lưu trong pending approval, không gọi lại skill để tự quyết định command mới.
-
-## Troubleshooting
-
-### Docker không kết nối được daemon
-
-Nếu gặp lỗi quyền trên Windows:
-
-```text
-open //./pipe/docker_engine: Access is denied
-```
-
-Hãy mở Docker Desktop và chạy terminal với quyền phù hợp.
-
-### Frontend build lỗi Rollup optional dependency
-
-Nếu dùng `node_modules` được cài từ môi trường khác, Rollup/Vite có thể thiếu optional native package. Cách xử lý:
-
-```bash
-cd frontend
-rm -rf node_modules
-npm install
-npm run build
-```
-
-Trên Windows, có thể xóa `node_modules` bằng File Explorer hoặc PowerShell rồi chạy lại `npm install`.
-
-### Provider trả rate limit/API key error
-
-Backend sẽ cố gắng format lỗi provider thành thông báo dễ hiểu. Kiểm tra:
-
-- API key.
-- Base URL.
-- Model name.
-- Quota/rate limit của provider.
-
-### Không thấy approval card
-
-Kiểm tra:
-
-- Prompt có `dry_run=false` chưa.
-- Action có thuộc dangerous actions không (`restart_docker`, `restart_service`).
-- Provider có gọi đúng `node_health_remediate` không.
-- Nếu demo restart docker ổn định, dùng threshold thấp như `ram_threshold=0` và `cpu_threshold=0`.
-
-## Trạng thái hiện tại
-
-Kết quả lần chạy gần nhất (18/11/2026, máy local); số liệu cập nhật được ghi trong `upgrade.md`:
-
-- Backend: 365 test OK, 34 skip khi thiếu PostgreSQL/Docker/SSH thật; Ruff pass.
-- Eval offline: 12 contract, 16 adversarial, 20 workflow passed.
-- Frontend: eslint, typecheck, 9 unit test, 13 Playwright E2E (fixture) pass.
-- Ragas quality snapshots: 11 executed successfully trong lần chạy gần nhất được ghi nhận (chưa chạy lại).
-- Chưa kiểm chứng: GitHub CI (chưa có PR nên chưa chạy), provider/ClickHouse/SSH thật, holdout NOC.
-
-## Hướng phát triển
-
-- Nguồn KPI/link/topology/maintenance live và dữ liệu NOC có nhãn để hiệu chuẩn các skill triage (xem `operations/skill-packages.txt`).
-- SSO/JWKS thay cho bearer principal cấu hình sẵn; lọc dòng theo site cho alarm/inventory tổng hợp.
-- `@resource` và chọn model trên UI; chèn intervention giữa lúc một batch tool đang chạy.
-- Mở rộng Ragas dataset định kỳ, có hold-out set để tránh overfit prompt/model vào một bộ snapshot cố định.
-- Cân nhắc LangGraph hoặc workflow engine nếu agent flow phát triển thành nhiều branch/state phức tạp.
+- Chưa có SSO; người dùng được khai báo trong cấu hình server.
+- KPI, link và topology chưa có nguồn dữ liệu trực tiếp; các skill mẫu nhận số liệu do người vận hành nhập.
+- Người dùng bị giới hạn theo trạm chỉ dùng được các công cụ theo trạm, không xem được số tổng toàn mạng.
